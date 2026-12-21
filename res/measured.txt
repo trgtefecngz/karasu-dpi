@@ -1,0 +1,3 @@
+# What testers' diagnostics reports measured: provider, site, method, opened, tried, reports.
+# Written by scripts/read-reports.mjs. Empty until there are reports: then the app starts with
+# the guesses in src/net/isp.rs.

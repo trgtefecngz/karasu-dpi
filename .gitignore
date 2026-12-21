@@ -1,0 +1,8 @@
+target/
+.claude/
+*.log
+verify-report.txt
+verify-selfheal-report.txt
+verify-browser-report.txt
+verify-all-report.txt
+paket/

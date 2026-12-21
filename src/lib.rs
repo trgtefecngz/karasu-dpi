@@ -1,0 +1,19 @@
+//! Karasu DPI library. The binaries are thin wrappers so that unit tests run in a
+//! test executable that does not carry the `requireAdministrator` manifest.
+
+pub mod app;
+pub mod auto;
+pub mod cli;
+pub mod config;
+pub mod diag;
+pub mod dns;
+pub mod engine;
+pub mod logging;
+pub mod net;
+pub mod platform;
+pub mod proto;
+pub mod scan;
+#[cfg(feature = "sim")]
+pub mod sim;
+pub mod sites;
+pub mod targets;

@@ -1,0 +1,79 @@
+[package]
+name = "karasu-dpi"
+version = "26.12.1"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Windows tray DPI-bypass app"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.4"
+lru = "0.19.2"
+hickory-proto = { version = "0.26", default-features = false, features = ["std"] }
+# Already in the exe (pictures); unpacks the catalogue of addresses.
+miniz_oxide = { version = "0.9", features = ["with-alloc"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "0.7"
+# Already part of rustls; used to read the names in a certificate.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# Pinned: the winit access is an unstable API. Software renderer only (memory).
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "system-tray", "unstable-winit-030"] }
+toml = "1"
+tracing = "0.1"
+tracing-appender = "0.2"
+# Without "env-filter": it brings a regular expression engine, and the level is fixed.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "tracing-log"] }
+windivert = "0.6"
+windivert-sys = "0.10"
+windows = { version = "0.48", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+# Test-only local DPI simulator (src/sim). Never part of a normal build.
+sim = []
+# The tray app over a fake engine, to look at the panel without administrator rights.
+preview = []
+
+[build-dependencies]
+embed-resource = "3"
+miniz_oxide = { version = "0.9", features = ["with-alloc"] }
+slint-build = "=1.19.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Small: the packet code is as fast as with 3 for any use (measured with `packet_path_speed`:
+# 0.06 microseconds for a data packet, about 1 for the first message to a site on the list).
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+lto = true
+strip = true
+
+# Enough for a backtrace with line numbers; full debug data made `target` several GB larger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[[bin]]
+name = "karasu-dpi"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "karasu-dpi-cli"
+path = "src/bin/karasu-dpi-cli.rs"
+test = false
+
+[[bin]]
+name = "karasu-dpi-preview"
+path = "src/bin/karasu-dpi-preview.rs"
+test = false
+required-features = ["preview"]

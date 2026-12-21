@@ -1,0 +1,785 @@
+// The whole interface: one tray icon and one panel, no window of its own. The sentences come from Rust
+// (src/app/text.rs); this file holds layout, colours and the fixed labels.
+import { Button, LineEdit, ListView, Palette, ProgressIndicator } from "std-widgets.slint";
+
+export enum Tone { off, busy, good, warning, error }
+export enum Page { main, mode, method, dns, sites }
+
+export struct Choice {
+    title: string,
+    detail: string,
+    selected: bool,
+}
+
+// A row of the sites page: the head of a card, or one address of an open card.
+export struct SiteRow {
+    head: bool,
+    title: string,
+    detail: string,
+    // How the site did in the last search; empty when nothing is known.
+    state: string,
+    bad: bool,
+    on: bool,
+    open: bool,
+    site: int,
+    address: int,
+}
+
+global Icons {
+    pure public function shield(tone: Tone) -> image {
+        tone == Tone.off ? @image-url("tray-off.svg")
+            : tone == Tone.busy ? @image-url("tray-busy.svg")
+            : tone == Tone.good ? @image-url("tray-good.svg")
+            : tone == Tone.warning ? @image-url("tray-warning.svg")
+            : @image-url("tray-error.svg")
+    }
+}
+
+global Look {
+    in-out property <bool> dark;
+    out property <color> panel: dark ? #202020 : #F3F3F3;
+    out property <color> card: dark ? #2B2B2B : #FBFBFB;
+    out property <color> card-hover: dark ? #323232 : #F6F6F6;
+    out property <color> card-press: dark ? #272727 : #F0F0F0;
+    out property <color> line: dark ? #1A1A1A : #E5E5E5;
+    out property <color> subtle: dark ? #2D2D2D : #EAEAEA;
+    out property <color> subtle-press: dark ? #292929 : #EDEDED;
+    out property <color> text: dark ? #FFFFFF : #1B1B1B;
+    out property <color> text-2: dark ? #E0E0E0 : #404040;
+    out property <color> text-off: dark ? #8E8E8E : #868686;
+    out property <color> caution: dark ? #FCE100 : #8A4B00;
+    // One step above the Fluent sizes: the renderer has no ClearType, so small text looks thin.
+    out property <length> size-title: 22px;
+    out property <length> size-page: 18px;
+    out property <length> size-body: 16px;
+    out property <length> size-detail: 15px;
+    out property <length> size-small: 14px;
+}
+
+// Click, hover, keyboard focus and Enter/Space for a custom control.
+component Press inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <color> rest: transparent;
+    in property <color> hover: Look.subtle;
+    in property <color> press: Look.subtle-press;
+    callback clicked();
+    accessible-role: button;
+    accessible-action-default => { root.clicked(); }
+    border-radius: 4px;
+    background: !enabled ? rest : touch.pressed ? press : touch.has-hover ? hover : rest;
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+    @children
+    if keys.has-focus : Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 4px;
+        border-width: 2px;
+        border-color: Look.text;
+    }
+}
+
+component Chevron inherits Path {
+    in property <bool> back;
+    in property <bool> down;
+    width: back ? 7px : down ? 10px : 5px;
+    height: back ? 14px : down ? 5px : 10px;
+    viewbox-width: down ? 10 : 5;
+    viewbox-height: down ? 5 : 10;
+    commands: back ? "M 5 0 L 0 5 L 5 10" : down ? "M 0 0 L 5 5 L 10 0" : "M 0 0 L 5 5 L 0 10";
+    stroke-width: 1.2px;
+    fill: transparent;
+}
+
+// "Mode        Targeted >"
+component SettingRow inherits Press {
+    in property <string> label;
+    in property <string> value;
+    in property <string> warning;
+    rest: Look.card;
+    hover: Look.card-hover;
+    press: Look.card-press;
+    height: 54px;
+    accessible-label: label + ": " + value;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.label;
+                font-size: Look.size-body;
+                color: root.enabled ? Look.text : Look.text-off;
+            }
+            if root.warning != "" : Text {
+                text: root.warning;
+                font-size: Look.size-small;
+                color: Look.caution;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.value;
+            font-size: Look.size-body;
+            vertical-alignment: center;
+            color: root.enabled ? Look.text-2 : Look.text-off;
+        }
+        VerticalLayout {
+            alignment: center;
+            Chevron { stroke: root.enabled ? Look.text-2 : Look.text-off; }
+        }
+    }
+}
+
+component Toggle inherits VerticalLayout {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    alignment: center;
+    Rectangle {
+        width: 40px;
+        height: 20px;
+        border-radius: 10px;
+        border-width: root.on ? 0px : 1px;
+        border-color: root.enabled ? Look.text-2 : Look.text-off;
+        background: !root.on ? transparent : root.enabled ? Palette.accent-background : Look.text-off;
+        Rectangle {
+            x: root.on ? 23px : 4px;
+            y: 4px;
+            width: 12px;
+            height: 12px;
+            border-radius: 6px;
+            background: root.on ? Palette.accent-foreground : root.enabled ? Look.text-2 : Look.text-off;
+        }
+    }
+}
+
+// "Start with Windows     (o )"
+component SwitchRow inherits Press {
+    in property <string> label;
+    in property <string> detail;
+    in property <bool> on;
+    rest: Look.card;
+    hover: Look.card-hover;
+    press: Look.card-press;
+    height: 54px;
+    accessible-role: switch;
+    accessible-checked: on;
+    accessible-label: label;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.label;
+                font-size: Look.size-body;
+                color: root.enabled ? Look.text : Look.text-off;
+            }
+            Text {
+                text: root.detail;
+                font-size: Look.size-small;
+                color: root.enabled ? Look.text-2 : Look.text-off;
+                overflow: elide;
+            }
+        }
+        Toggle {
+            on: root.on;
+            enabled: root.enabled;
+        }
+    }
+}
+
+component ChoiceRow inherits Press {
+    in property <Choice> choice;
+    accessible-label: choice.title;
+    HorizontalLayout {
+        padding: 6px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 12px;
+        VerticalLayout {
+            padding-top: 1px;
+            alignment: start;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                border-width: root.choice.selected ? 5px : 1px;
+                border-color: root.choice.selected ? Palette.accent-background : Look.text-2;
+                background: root.choice.selected ? Palette.accent-foreground : transparent;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 1px;
+            Text {
+                text: root.choice.title;
+                font-size: Look.size-body;
+                color: Look.text;
+            }
+            Text {
+                text: root.choice.detail;
+                font-size: Look.size-small;
+                color: Look.text-2;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component Link inherits Press {
+    in property <string> text;
+    height: 38px;
+    accessible-label: text;
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        font-size: Look.size-detail;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        color: root.enabled ? Look.text : Look.text-off;
+    }
+}
+
+component MainPage inherits VerticalLayout {
+    in property <Tone> tone;
+    in property <string> headline;
+    in property <string> detail;
+    in property <string> note;
+    in property <bool> can-act;
+    in property <bool> is-on;
+    in property <bool> can-retry;
+    in property <bool> diagnosing;
+    in property <float> progress;
+    in property <bool> open;
+    in property <string> mode;
+    in property <string> method;
+    in property <string> dns;
+    in property <string> dns-warning;
+    in property <int> site-count;
+    in property <bool> autostart;
+    callback set-autostart(bool);
+    callback toggle();
+    callback retry();
+    callback go(Page);
+    callback open-logs();
+    callback diagnose();
+    callback cancel-diagnose();
+
+    padding: 16px;
+    spacing: 12px;
+
+    HorizontalLayout {
+        height: 94px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            Image {
+                source: Icons.shield(root.tone);
+                width: 40px;
+                height: 40px;
+            }
+        }
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+            alignment: start;
+            Text {
+                text: root.headline;
+                font-size: Look.size-title;
+                font-weight: 600;
+                color: Look.text;
+            }
+            Text {
+                text: root.detail;
+                font-size: Look.size-detail;
+                color: Look.text-2;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    Rectangle {
+        height: 3px;
+        // Only while it can be seen: a hidden panel must not animate.
+        if root.open && root.tone == Tone.busy : ProgressIndicator {
+            width: parent.width;
+            indeterminate: !root.diagnosing;
+            progress: root.progress;
+        }
+    }
+
+    HorizontalLayout {
+        height: 40px;
+        spacing: 8px;
+        Button {
+            horizontal-stretch: 1;
+            primary: !root.is-on;
+            enabled: root.can-act;
+            text: root.is-on ? "Disconnect" : "Connect";
+            clicked => { root.toggle(); }
+        }
+        if root.can-retry : Button {
+            horizontal-stretch: 1;
+            primary: root.tone != Tone.good;
+            text: "Try again";
+            clicked => { root.retry(); }
+        }
+    }
+
+    Rectangle {
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: Look.line;
+        background: Look.line;
+        VerticalLayout {
+            padding: 1px;
+            spacing: 1px;
+            SettingRow {
+                label: "My sites";
+                value: root.site-count == 0 ? "None" : root.site-count;
+                enabled: root.can-act;
+                clicked => { root.go(Page.sites); }
+            }
+            SettingRow {
+                label: "Mode";
+                value: root.mode;
+                enabled: root.can-act;
+                clicked => { root.go(Page.mode); }
+            }
+            SettingRow {
+                label: "Method";
+                value: root.method;
+                enabled: root.can-act;
+                clicked => { root.go(Page.method); }
+            }
+            SettingRow {
+                label: "Secure DNS";
+                value: root.dns;
+                warning: root.dns-warning;
+                enabled: root.can-act;
+                clicked => { root.go(Page.dns); }
+            }
+            SwitchRow {
+                label: "Start with Windows";
+                detail: "In the tray, connected by itself";
+                on: root.autostart;
+                enabled: root.can-act;
+                clicked => { root.set-autostart(!root.autostart); }
+            }
+        }
+    }
+
+    Text {
+        text: root.note;
+        height: 20px;
+        font-size: Look.size-small;
+        color: Look.text-2;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        Link {
+            horizontal-stretch: 1;
+            text: "Open logs";
+            clicked => { root.open-logs(); }
+        }
+        Link {
+            horizontal-stretch: 1;
+            text: root.diagnosing ? "Cancel report" : "Diagnostics report";
+            enabled: root.diagnosing || root.can-act;
+            clicked => {
+                if (root.diagnosing) {
+                    root.cancel-diagnose();
+                } else {
+                    root.diagnose();
+                }
+            }
+        }
+    }
+}
+
+component PageHeader inherits HorizontalLayout {
+    in property <string> title;
+    callback back();
+    height: 36px;
+    spacing: 8px;
+    Press {
+        width: 36px;
+        accessible-label: "Back";
+        clicked => { root.back(); }
+        Chevron {
+            back: true;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            stroke: Look.text;
+        }
+    }
+    Text {
+        text: root.title;
+        font-size: Look.size-page;
+        font-weight: 600;
+        color: Look.text;
+        vertical-alignment: center;
+    }
+}
+
+// The head of a card: "v Discord / 28 known addresses      Remove"
+component SiteHead inherits Press {
+    in property <SiteRow> item;
+    callback remove();
+    rest: Look.card;
+    hover: Look.card-hover;
+    press: Look.card-press;
+    accessible-label: item.title + ", " + item.state + ", " + item.detail;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 6px;
+        spacing: 12px;
+        VerticalLayout {
+            width: 10px;
+            alignment: center;
+            Chevron {
+                down: root.item.open;
+                stroke: Look.text-2;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.title;
+                font-size: Look.size-body;
+                color: Look.text;
+                overflow: elide;
+            }
+            if root.item.state != "" : Text {
+                text: root.item.state;
+                font-size: Look.size-small;
+                color: root.item.bad ? Look.caution : Look.text-2;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.detail;
+                font-size: Look.size-small;
+                color: Look.text-2;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Link {
+                width: 78px;
+                height: 36px;
+                text: "Remove";
+                clicked => { root.remove(); }
+            }
+        }
+    }
+}
+
+component AddressRow inherits Press {
+    border-radius: 0px;
+    in property <SiteRow> item;
+    rest: Look.card;
+    hover: Look.card-hover;
+    press: Look.card-press;
+    accessible-role: switch;
+    accessible-checked: item.on;
+    accessible-label: item.title;
+    HorizontalLayout {
+        padding-left: 36px;
+        padding-right: 14px;
+        spacing: 10px;
+        Text {
+            text: root.item.title;
+            horizontal-stretch: 1;
+            font-size: Look.size-detail;
+            color: root.item.on ? Look.text : Look.text-2;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Toggle { on: root.item.on; }
+    }
+}
+
+component SitesPage inherits VerticalLayout {
+    in property <[SiteRow]> rows;
+    in property <string> error;
+    callback back();
+    callback add(string) -> bool;
+    callback remove(int);
+    callback open(int);
+    callback switch(int, int, bool);
+
+    function try-add() {
+        if (root.add(input.text)) {
+            input.text = "";
+            list.content-y = 0px;
+        }
+        input.focus();
+    }
+
+    padding: 10px;
+    spacing: 8px;
+    PageHeader {
+        title: "My sites";
+        back => { root.back(); }
+    }
+    Text {
+        text: "The app opens these sites. Open a card to see the addresses that belong to it.";
+        font-size: Look.size-small;
+        color: Look.text-2;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        height: 38px;
+        input := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "example.com";
+            accepted => { root.try-add(); }
+        }
+        Button {
+            text: "Add";
+            primary: true;
+            clicked => { root.try-add(); }
+        }
+    }
+    Text {
+        text: root.error != "" ? root.error : root.rows.length == 0 ? "The list is empty. Type a site above." : "";
+        height: 20px;
+        font-size: Look.size-small;
+        color: root.error != "" ? Look.caution : Look.text-2;
+        overflow: elide;
+    }
+    list := ListView {
+        vertical-stretch: 1;
+        for row in root.rows : Rectangle {
+            // Cards are 6px apart.
+            height: !row.head ? 40px : row.state == "" ? 62px : 82px;
+            if row.head : SiteHead {
+                y: 0px;
+                width: parent.width - 12px;
+                x: 0px;
+                height: parent.height - 6px;
+                item: row;
+                clicked => { root.open(row.site); }
+                remove => { root.remove(row.site); }
+            }
+            if !row.head : AddressRow {
+                y: -6px;
+                x: 0px;
+                width: parent.width - 12px;
+                height: 40px;
+                item: row;
+                clicked => { root.switch(row.site, row.address, !row.on); }
+            }
+        }
+    }
+}
+
+component ChoicePage inherits VerticalLayout {
+    in property <string> title;
+    in property <[Choice]> choices;
+    callback back();
+    callback pick(int);
+
+    padding: 10px;
+    spacing: 2px;
+    alignment: start;
+    PageHeader {
+        title: root.title;
+        back => { root.back(); }
+    }
+    for c[i] in root.choices : ChoiceRow {
+        choice: c;
+        clicked => { root.pick(i); }
+    }
+}
+
+export component Panel inherits Window {
+    title: "Karasu DPI";
+    no-frame: true;
+    width: 400px;
+    height: 588px;
+    background: Look.panel;
+    default-font-size: 16px;
+
+    in property <bool> dark;
+    // The panel is on screen.
+    in-out property <bool> open;
+    in property <Tone> tone;
+    in property <string> headline;
+    in property <string> detail;
+    in property <string> note;
+    // False while stopping and during diagnostics.
+    in property <bool> can-act: true;
+    in-out property <bool> is-on;
+    in property <bool> can-retry;
+    in property <bool> diagnosing;
+    in property <float> progress;
+    in property <string> mode;
+    in property <string> method;
+    in property <string> dns;
+    in property <string> dns-warning;
+    in property <[Choice]> modes;
+    in property <[Choice]> methods;
+    in property <[Choice]> dnses;
+    in property <int> site-count;
+    in property <[SiteRow]> site-rows;
+    in property <string> site-error;
+    in property <bool> autostart;
+    in-out property <Page> page: Page.main;
+
+    callback toggle();
+    callback retry();
+    callback pick(Page, int);
+    callback open-logs();
+    callback diagnose();
+    callback cancel-diagnose();
+    callback dismiss();
+    callback set-autostart(bool);
+    callback add-site(string) -> bool;
+    callback remove-site(int);
+    callback open-site(int);
+    // Site, address, on.
+    callback switch-address(int, int, bool);
+    // The changes on the sites page are complete.
+    callback left-sites();
+
+    // Called each time the panel opens.
+    public function reset() {
+        root.page = Page.main;
+        keys.focus();
+    }
+
+    function theme() {
+        Look.dark = root.dark;
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => { root.theme(); }
+    changed dark => { root.theme(); }
+    // The focused control went with the old page; Esc must go on working.
+    changed page => { keys.focus(); }
+    changed can-act => {
+        if (!root.can-act) {
+            if (root.page == Page.sites) {
+                root.left-sites();
+            }
+            root.page = Page.main;
+        }
+    }
+
+    forward-focus: keys;
+    keys := FocusScope {
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            reject
+        }
+
+        if root.page == Page.main : MainPage {
+            tone: root.tone;
+            headline: root.headline;
+            detail: root.detail;
+            note: root.note;
+            can-act: root.can-act;
+            is-on: root.is-on;
+            can-retry: root.can-retry;
+            diagnosing: root.diagnosing;
+            progress: root.progress;
+            open: root.open;
+            mode: root.mode;
+            method: root.method;
+            dns: root.dns;
+            dns-warning: root.dns-warning;
+            site-count: root.site-count;
+            autostart: root.autostart;
+            set-autostart(on) => { root.set-autostart(on); }
+            toggle => { root.toggle(); }
+            retry => { root.retry(); }
+            go(p) => { root.page = p; }
+            open-logs => { root.open-logs(); }
+            diagnose => { root.diagnose(); }
+            cancel-diagnose => { root.cancel-diagnose(); }
+        }
+        if root.page == Page.sites : SitesPage {
+            rows: root.site-rows;
+            error: root.site-error;
+            back => {
+                root.left-sites();
+                root.page = Page.main;
+            }
+            add(s) => { root.add-site(s) }
+            remove(i) => { root.remove-site(i); }
+            open(i) => { root.open-site(i); }
+            switch(i, j, on) => { root.switch-address(i, j, on); }
+        }
+        if root.page != Page.main && root.page != Page.sites : ChoicePage {
+            title: root.page == Page.mode ? "Mode" : root.page == Page.method ? "Method" : "Secure DNS";
+            choices: root.page == Page.mode ? root.modes : root.page == Page.method ? root.methods : root.dnses;
+            back => { root.page = Page.main; }
+            pick(i) => {
+                root.pick(root.page, i);
+                root.page = Page.main;
+            }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <Tone> tone;
+    in property <string> status: "Not connected";
+    in property <bool> is-on;
+    in property <bool> can-toggle: true;
+    callback open-panel();
+    callback toggle();
+    callback open-logs();
+    callback exit();
+
+    icon: Icons.shield(tone);
+    tooltip: "Karasu DPI: " + status;
+    clicked => { root.open-panel(); }
+    Menu {
+        MenuItem {
+            title: root.is-on ? "Disconnect" : "Connect";
+            enabled: root.can-toggle;
+            activated => { root.toggle(); }
+        }
+        MenuItem {
+            title: "Open logs";
+            activated => { root.open-logs(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Exit";
+            activated => { root.exit(); }
+        }
+    }
+}

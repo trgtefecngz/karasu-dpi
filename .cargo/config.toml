@@ -1,0 +1,13 @@
+# windivert-sys (pulled in by the `windivert` crate) links WinDivert dynamically when
+# WINDIVERT_PATH points at a directory containing WinDivert.lib; no `vendored`/`static` feature.
+# We point it at third_party/windivert-msvc, NOT third_party/windivert: the official WinDivert.lib
+# is a MinGW-style import library, which link.exe cannot delay-load (LNK4199). windivert-msvc
+# holds an MSVC short-format import lib generated from the DLL's exports (see its README).
+# `relative = true` resolves against the directory containing `.cargo/` (works in worktrees).
+[env]
+WINDIVERT_PATH = { value = "third_party/windivert-msvc", relative = true }
+
+# The C runtime goes into the exe: VCRUNTIME140.dll does not come with Windows, and without it the
+# app would not start at all (VISION: no runtime is needed).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
