@@ -1,68 +1,133 @@
-# Karasu DPI
+<p align="center">
+  <img src="ui/tray-good.svg" width="64" height="64" alt="Karasu DPI shield">
+</p>
 
-A small Windows tray app that gets past the website blocking (DPI and DNS) used by Turkish internet providers, for example for Discord. It is not a VPN: your traffic goes straight to the site, and your IP address stays the same.
+<h1 align="center">Karasu DPI</h1>
 
-[Türkçe kullanım](README.tr.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+<p align="center">
+  Automatic, local DPI and DNS bypass for Windows.
+</p>
 
-> **26.12.1 · Early version.** The version uses year, month and release number within the month. The app has been tested against a local DPI simulator. Results from Turkish internet providers are still needed.
+<p align="center">
+  <strong>26.12.1</strong> · Windows x64 · Rust · AGPL-3.0
+</p>
 
-## Use it
-1. Start `karasu-dpi.exe` and allow the administrator prompt. The app needs it to work with network packets.
-2. Click the shield next to the clock, then **Connect**.
+<p align="center">
+  <a href="../../releases">Releases</a> ·
+  <a href="README.tr.md">Türkçe kullanım</a> ·
+  <a href="docs/TROUBLESHOOTING.md">Troubleshooting</a>
+</p>
 
-In **Auto** the app looks up your provider, checks every enabled site on your list, tries the methods one by one, and keeps the one that opens the most without breaking the sites that already worked. If it stops working later, the app looks for another one by itself. Large lists take longer to check. If no safe method works, DPI packet changes are suspended while Auto keeps looking.
+## Overview
 
-| Setting | What it does |
-|---|---|
-| My sites | Discord, Roblox, Wattpad, Pastebin, Bitly and archive.today are there from the start. Add as many sites as you need and remove any that you do not want. Each site comes with its known addresses. |
-| Mode: Targeted | DPI changes target the sites under **My sites**. Some encrypted or split handshakes use learned destination IPs, which can be shared by multiple sites. |
-| Mode: General | Every site. VPNs and tunnels that only use QUIC stop working in this mode. |
-| Method | Auto, or one method by hand |
-| Secure DNS | Applies to ordinary system DNS lookups, sending them encrypted to Cloudflare, Google or Quad9. Local names are passed through. |
-| Start with Windows | Starts in the tray and connects by itself |
+Karasu DPI is an open-source Windows tray application designed to restore access to websites restricted through deep packet inspection (DPI) and DNS filtering. It processes network packets locally with WinDivert, so connections continue directly to their destinations.
 
-It cannot open a site whose server address is blocked completely. That needs a VPN.
+The application automatically tests bypass methods and chooses a safe strategy for the user's network. All controls are available from a compact system tray panel.
 
-## What it changes on your PC
-- While connected, it filters packets through the [WinDivert](https://github.com/basil00/WinDivert) driver. **Disconnect** and **Exit** end that.
-- Its files are in `%ProgramData%\KarasuDPI`: settings, logs, reports and the driver.
-- "Start with Windows" makes one scheduled task named *Karasu DPI* and a copy of the app in `C:\Program Files\KarasuDPI`. Switching it off removes both. If the app runs from that copy at the moment, the copy goes the next time you start the app from another place.
-- A site you add that the app does not know is asked once, after connecting, which other addresses belong to it.
-- It sends nothing to the developer. To find your provider it asks ipinfo.io (or ip-api.com) once per connection or network change.
+> **Release status — 26.12.1.** Verified with a local DPI simulator, a real browser and the WinDivert driver. Feedback from Turkish internet service providers is needed to establish real-world compatibility.
 
-To update it: **Exit** first, then start the new exe. If it starts with Windows, the copy is updated too.
+## Features
 
-To remove it: switch off "Start with Windows", **Exit** and restart Windows (the driver file stays in use until then, without doing anything). Then delete the exe, `%ProgramData%\KarasuDPI` and, if it is there, `C:\Program Files\KarasuDPI`.
+- **Automatic strategy selection** — checks the enabled sites, tries available methods and selects the one that opens the most sites while protecting previously working connections.
+- **Self-healing** — detects connection problems and searches for a working method again. Results are cached per network.
+- **My sites** — an editable list with no fixed site-count limit. Known addresses are added automatically and can be individually enabled or disabled.
+- **Targeted and General modes** — restrict DPI processing to selected sites or apply it broadly.
+- **Secure DNS** — encrypted DNS via Cloudflare, Google or Quad9, with provider failover and local-name handling.
+- **Manual control** — choose a specific strategy, connect or disconnect at any time, and optionally start with Windows.
+- **Diagnostics** — local reports and logs help identify connection problems and improve future releases.
 
-## Build
-You need Rust (MSVC) on Windows.
+## Getting started
+
+### Requirements
+
+- Windows x64
+- Administrator permission to load the WinDivert network driver
+
+### Installation and use
+
+1. Download the version ZIP from [Releases](../../releases) when available, then extract it.
+2. Close other DPI bypass tools or VPNs before testing.
+3. Run `karasu-dpi.exe` and approve the Windows administrator prompt.
+4. Select the shield in the notification area and press **Connect**.
+5. Wait for the automatic check, then reopen the website or application.
+
+The first connection may take a minute or two. Large site lists take longer because all enabled sites are checked in bounded batches.
+
+Windows may show an unknown publisher notification because the application executable is currently unsigned.
+
+## Settings
+
+| Setting | Description |
+| --- | --- |
+| **My sites** | Add websites and review their known addresses. Discord, Roblox, Wattpad, Pastebin, Bitly and archive.today are preconfigured. |
+| **Targeted** | Focuses DPI changes on selected sites. Shared destination IPs can still affect IP-based handling when the hostname is unavailable. |
+| **General** | Applies DPI processing broadly. QUIC-only applications and tunnels may be affected. |
+| **Method** | Auto or a manually selected strategy. Auto suspends DPI changes if no safe method is found. |
+| **Secure DNS** | Select an encrypted DNS provider, or turn encrypted DNS processing off. |
+| **Start with Windows** | Optionally starts the app from an administrator-protected scheduled task. |
+
+The site check distinguishes confirmed accessibility from partial results, unreachable hosts and sites that open without a DPI method. Secure DNS can help even when a DPI method is unnecessary.
+
+Server IP blocks and other network-level restrictions may require a different solution. See the [troubleshooting guide](docs/TROUBLESHOOTING.md) for known limitations.
+
+## Privacy and system changes
+
+Karasu DPI stores its configuration, logs, reports, strategy cache and driver files under `%ProgramData%\KarasuDPI`.
+
+- Network traffic is processed locally. The destination sees the user's normal IP address.
+- Provider detection queries ipinfo.io or, as a fallback, ip-api.com. Address discovery may contact a site added under **My sites**.
+- Secure DNS uses the selected public resolver. If encrypted DNS becomes unavailable, the app can pass queries through to the system resolver.
+- Diagnostic reports remain on the device until shared. Personal site names are masked in the generated reports.
+- **Disconnect** stops packet processing. **Exit** closes the application and its active driver handles.
+
+To update, exit Karasu DPI and run the new executable. To uninstall, disable **Start with Windows**, exit the app, restart Windows, then remove the executable and its Karasu DPI folders under ProgramData and Program Files.
+
+## Build from source
+
+Install the Rust MSVC toolchain, the MSVC build tools and the Windows SDK.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
 
-To look at the panel without administrator rights or a driver:
+The release archive and its SHA-256 checksum are written to `target/package/`.
+
+Run the tray interface with a simulated engine for development:
 
 ```powershell
 cargo run --features preview --bin karasu-dpi-preview
 ```
 
-## Code
-| Where | What |
-|---|---|
-| `src/app/`, `ui/panel.slint` | The tray icon and its panel (Slint). `control.rs` is the worker that owns the engine, `text.rs` holds every sentence, `fake.rs` a fake engine for the preview |
-| `src/engine/` | The packet engine on WinDivert: which packets to change and how (`plan.rs`), the loop (`runtime.rs`), QUIC and UDP (`udp.rs`) |
-| `src/dns/` | Encrypted DNS: catches the system's lookups and answers them over DoH |
-| `src/auto/` | Auto: measures the sites, tries the methods (`select.rs`), watches and searches again (`monitor.rs`), remembers per network (`cache.rs`) |
-| `src/sites.rs`, `res/catalogue.txt` | The list of sites and which addresses belong to each (from v2fly/domain-list-community, `scripts/make-catalogue.mjs`) |
-| `src/scan.rs` | Asks a site that is not in the catalogue for its other addresses |
-| `src/diag.rs` | The diagnostics report; `scripts/read-reports.mjs` turns reports into `res/measured.txt` |
-| `src/platform/` | Windows: protected data folder, driver files, Start with Windows |
-| `src/sim/` | A DPI simulator for tests (`--features sim`); `scripts/verify-*.ps1` use it for live checks with the real driver |
+Run the unit and offline simulator tests:
 
 ```powershell
-cargo test --features preview,sim
+cargo test --locked --features preview,sim --lib
 ```
 
-## Licence
-[AGPL-3.0-only](LICENSE). Parts by others: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+The live Windows driver and browser verification script requires administrator permission and an internet connection.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\verify-all.ps1
+```
+
+## Architecture
+
+| Component | Location |
+| --- | --- |
+| Windows tray interface | `src/app/`, `ui/panel.slint` |
+| WinDivert packet engine | `src/engine/` |
+| DNS over HTTPS | `src/dns/` |
+| Strategy selection and recovery | `src/auto/` |
+| Site catalogue and address discovery | `src/sites.rs`, `src/scan.rs`, `res/catalogue.txt` |
+| Windows integration | `src/platform/` |
+| Diagnostics and DPI simulator | `src/diag.rs`, `src/sim/` |
+
+## Feedback and contributions
+
+Please report reproducible problems in [Issues](../../issues). Include your Windows version, the internet provider, the affected website or app, and the observed behavior. A diagnostic report is especially useful for connection and strategy-selection issues. Review any information before sharing it.
+
+## License
+
+Karasu DPI is licensed under the [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-only).
+
+It uses [WinDivert](https://github.com/basil00/WinDivert), [Slint](https://slint.dev/) and other open-source components. Their licenses and acknowledgements are provided in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
