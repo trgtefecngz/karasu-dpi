@@ -1,10 +1,11 @@
 //! ISP detection by ASN.
 //!
 //! Everything fetched here is untrusted input. Bodies are capped, parsed strictly and the
-//! organisation name is stripped of control characters before it can reach a log. The plain
-//! HTTP fallback can be tampered with, so its result is flagged (`trusted == false`) and may
-//! only influence the strategy order. This module never stores or logs the public IP: the
-//! response bodies are parsed into the ASN and organisation only and then dropped.
+//! organisation name is stripped of control characters before it can reach a log. Both
+//! services use HTTPS. The secondary provider remains a strategy-ordering hint only, so
+//! changing providers cannot silently change the network identity. This module never stores
+//! or logs the public IP: the response bodies are parsed into the ASN and organisation only
+//! and then dropped.
 
 use std::io::Read;
 use std::time::Duration;
@@ -26,8 +27,7 @@ const MAX_ORG_CHARS: usize = 64;
 const MAX_ORG_INPUT: usize = 256;
 
 const IPINFO_URL: &str = "https://ipinfo.io/json";
-/// Plain HTTP: the free tier has no TLS. `fields` keeps the public IP out of the response.
-const IP_API_URL: &str = "http://ip-api.com/json?fields=as,isp";
+const IP_SB_URL: &str = "https://api.ip.sb/geoip";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnownIsp {
@@ -46,7 +46,7 @@ pub struct IspInfo {
     /// Organisation name, already sanitised (no control characters, length capped).
     pub org: String,
     pub known: Option<KnownIsp>,
-    /// False when the data came from the plain-HTTP fallback. Untrusted data may only be
+    /// False when the data came from the secondary provider. Untrusted data may only be
     /// used to order strategies, nothing else (cache keys, network id, ...).
     pub trusted: bool,
 }
@@ -226,9 +226,9 @@ struct IpinfoBody {
 }
 
 #[derive(Deserialize)]
-struct IpApiBody {
-    #[serde(rename = "as")]
-    as_field: Option<String>,
+struct IpSbBody {
+    asn: u32,
+    asn_organization: Option<String>,
     isp: Option<String>,
 }
 
@@ -238,19 +238,28 @@ pub(crate) fn parse_ipinfo_json(body: &[u8]) -> Option<(u32, String)> {
     parse_ipinfo_org(&b.org?)
 }
 
-/// Parse the ip-api.com body (`as` is `"AS<n> <name>"`, `isp` is only a name fallback).
-pub(crate) fn parse_ip_api_as(body: &[u8]) -> Option<(u32, String)> {
-    let b: IpApiBody = serde_json::from_slice(body).ok()?;
-    let (asn, mut org) = parse_ipinfo_org(&b.as_field?)?;
-    if org.is_empty() {
-        org = sanitize_org(&b.isp.unwrap_or_default());
+/// Parse only the ASN and organisation fields from IP.SB, ignoring location and IP fields.
+fn parse_ip_sb_json(body: &[u8]) -> Option<(u32, String)> {
+    let b: IpSbBody = serde_json::from_slice(body).ok()?;
+    if b.asn == 0 {
+        return None;
     }
-    Some((asn, org))
+    let org = b
+        .asn_organization
+        .as_deref()
+        .map_or_else(String::new, sanitize_org);
+    let org = if org.is_empty() {
+        sanitize_org(b.isp.as_deref().unwrap_or_default())
+    } else {
+        org
+    };
+    Some((b.asn, org))
 }
 
 fn http_client(timeout: Duration) -> Result<Client> {
     crate::dns::doh::install_crypto_provider();
     Client::builder()
+        .https_only(true)
         .timeout(timeout)
         .connect_timeout(timeout)
         .no_proxy()
@@ -291,8 +300,8 @@ fn info_from(asn: u32, org: String, trusted: bool) -> IspInfo {
     }
 }
 
-/// Detect the ISP: HTTPS ipinfo.io first, then the plain-HTTP ip-api.com fallback (marked
-/// untrusted). The public IP is never kept or logged.
+/// Detect the ISP over HTTPS: ipinfo.io first, then IP.SB as a strategy-ordering hint.
+/// The public IP is never kept or logged.
 pub fn detect(timeout: Duration) -> Result<IspInfo> {
     let timeout = timeout.min(MAX_TIMEOUT);
     let client = http_client(timeout)?;
@@ -302,11 +311,11 @@ pub fn detect(timeout: Duration) -> Result<IspInfo> {
         Ok((asn, org)) => Ok(info_from(asn, org, true)),
         Err(e1) => {
             tracing::debug!("ipinfo lookup failed: {e1:#}");
-            let second = fetch_capped(&client, IP_API_URL)
-                .and_then(|b| parse_ip_api_as(&b).ok_or_else(|| anyhow!("unexpected response")));
+            let second = fetch_capped(&client, IP_SB_URL)
+                .and_then(|b| parse_ip_sb_json(&b).ok_or_else(|| anyhow!("unexpected response")));
             match second {
                 Ok((asn, org)) => Ok(info_from(asn, org, false)),
-                Err(e2) => bail!("ISP detection failed (ipinfo: {e1:#}; ip-api: {e2:#})"),
+                Err(e2) => bail!("ISP detection failed (ipinfo: {e1:#}; ip.sb: {e2:#})"),
             }
         }
     }
@@ -414,18 +423,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_ip_api_as() {
-        let ok = br#"{"as":"AS15924 Vodafone Net Iletisim","isp":"Vodafone"}"#;
+    fn parse_ip_sb_json() {
+        let ok = br#"{"ip":"203.0.113.9","asn":15924,"asn_organization":"Vodafone Net Iletisim","isp":"Vodafone"}"#;
         assert_eq!(
-            super::parse_ip_api_as(ok),
+            super::parse_ip_sb_json(ok),
             Some((15924, "Vodafone Net Iletisim".into()))
         );
-        assert_eq!(super::parse_ip_api_as(br#"{"as":"","isp":"x"}"#), None);
-        assert_eq!(super::parse_ip_api_as(br#"{"status":"fail"}"#), None);
-        assert_eq!(super::parse_ip_api_as(b"<html>captive portal</html>"), None);
-        let evil = br#"{"as":"AS1 a\u001b[2Jb"}"#;
-        let (_, org) = super::parse_ip_api_as(evil).unwrap();
-        assert!(!org.chars().any(char::is_control));
+        assert_eq!(super::parse_ip_sb_json(br#"{"asn":0,"isp":"x"}"#), None);
+        assert_eq!(super::parse_ip_sb_json(br#"{"asn":"15924"}"#), None);
+        assert_eq!(super::parse_ip_sb_json(br#"{"status":"fail"}"#), None);
+        assert_eq!(super::parse_ip_sb_json(b"<html>captive portal</html>"), None);
+        assert_eq!(
+            super::parse_ip_sb_json(br#"{"asn":9121,"isp":"TTNET"}"#),
+            Some((9121, "TTNET".into()))
+        );
+        let evil = br#"{"asn":1,"asn_organization":"a\u001b[2Jb\u202e"}"#;
+        let (_, org) = super::parse_ip_sb_json(evil).unwrap();
+        assert!(!org.chars().any(|c| c.is_control() || c == '\u{202e}'));
+    }
+
+    #[test]
+    fn isp_client_rejects_plain_http() {
+        let client = http_client(Duration::from_secs(1)).unwrap();
+        let err = client.get("http://127.0.0.1/").send().unwrap_err();
+        assert!(err.is_builder());
     }
 
     #[test]

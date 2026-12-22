@@ -844,6 +844,7 @@ fn yes_no(b: bool) -> &'static str {
 fn dns_label(d: &DnsChoice) -> &'static str {
     match d {
         DnsChoice::Off => "off",
+        DnsChoice::Auto => "auto",
         DnsChoice::Cloudflare => "cloudflare",
         DnsChoice::Google => "google",
         DnsChoice::Quad9 => "quad9",
@@ -937,7 +938,7 @@ fn isp_section(r: &Result<IspInfo>) -> String {
                 if i.trusted {
                     "https"
                 } else {
-                    "plain http fallback (untrusted, ordering only)"
+                    "secondary HTTPS provider (ordering only)"
                 }
             )
         }
@@ -1979,7 +1980,7 @@ mod tests {
         let mut steps = Vec::new();
         let path = run(&d, &Config::default(), &mut |p| steps.push(p.clone())).unwrap();
         let text = read(&path);
-        for secret in [
+        for masked_value in [
             "Alice",
             "203.0.113.77",
             "fe80::abcd:1",
@@ -1988,7 +1989,7 @@ mod tests {
             "SECRET",
             "dns.private.example",
         ] {
-            assert!(!text.contains(secret), "{secret} leaked:\n{text}");
+            assert!(!text.contains(masked_value), "diagnostic redaction failed");
         }
         assert!(text.contains(r"C:\Users\<user>\AppData"));
         // The DNS check keeps the ISP's block address on purpose, and says "different" for it.

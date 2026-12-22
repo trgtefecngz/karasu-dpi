@@ -4,6 +4,7 @@
 pub mod app;
 pub mod auto;
 pub mod cli;
+pub mod compare;
 pub mod config;
 pub mod diag;
 pub mod dns;
@@ -17,3 +18,4 @@ pub mod scan;
 pub mod sim;
 pub mod sites;
 pub mod targets;
+pub mod update;

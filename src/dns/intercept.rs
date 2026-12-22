@@ -75,15 +75,28 @@ pub trait Resolver: Send + Sync {
     fn status(&self) -> ResolverStatus {
         ResolverStatus::default()
     }
+
+    /// Advance a background recovery check, even when the desktop is idle.
+    fn poll(&self) {}
 }
 
 /// State a resolver reports for the UI and the stats line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResolverReadiness {
+    #[default]
+    Starting,
+    Ready { latency_ms: u64 },
+    ProviderChanged,
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ResolverStatus {
     /// DoH is given up on: queries pass through to the system resolver (which may be poisoned).
     pub breaker_open: bool,
     /// Provider in use ("cloudflare", "google", "quad9", "custom"); empty if unknown.
     pub provider: &'static str,
+    pub readiness: ResolverReadiness,
 }
 
 impl Resolver for DohClient {
@@ -501,6 +514,7 @@ pub struct DnsStats {
     pub breaker_open: bool,
     /// Active DoH provider name.
     pub provider: &'static str,
+    pub readiness: ResolverReadiness,
 }
 
 #[derive(Default)]
@@ -709,7 +723,12 @@ impl DnsInterceptor {
             errors: c.errors.load(Ordering::Relaxed),
             breaker_open: st.breaker_open,
             provider: st.provider,
+            readiness: st.readiness,
         }
+    }
+
+    pub fn poll_resolver(&self) {
+        self.shared.resolver.poll();
     }
 
     /// False once the recv thread has exited.

@@ -7,6 +7,8 @@
 //! - Providers are tried in order: the user's choice first, then the other built-in ones. A
 //!   Custom provider is alone in its list, so it never fails over to a public resolver
 //!   (the user chose it for privacy).
+//! - Before interception, Auto checks the built-ins in parallel; explicit choices check their
+//!   preferred provider first. Failed startup checks open the breaker without delaying queries.
 //! - [`FAIL_THRESHOLD`] consecutive transport or provider failures (see
 //!   [`classify`]) on the current provider switch to the next one. Any DNS answer, NXDOMAIN and
 //!   SERVFAIL included, counts as a success and resets the counter.
@@ -23,14 +25,15 @@
 //! target hosts are possible. [`ResolverStatus::breaker_open`] exposes that so the UI can show
 //! "Secure DNS unavailable". Only state changes are logged, never queried names.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 
 use super::doh::{DohClient, ProviderFailure, TransportFailure};
-use super::intercept::{Resolver, ResolverStatus};
-use crate::config::DnsChoice;
+use super::intercept::{Resolver, ResolverReadiness, ResolverStatus};
+use crate::config::{DnsChoice, DnsProvider};
 
 /// Consecutive transport or provider failures before a provider is given up on.
 pub const FAIL_THRESHOLD: u32 = 3;
@@ -96,6 +99,8 @@ pub struct Breaker {
     /// Providers that reached the threshold since the last success.
     exhausted: usize,
     open: Option<Open>,
+    readiness: ResolverReadiness,
+    generation: u64,
 }
 
 impl Breaker {
@@ -106,6 +111,8 @@ impl Breaker {
             consecutive: 0,
             exhausted: 0,
             open: None,
+            readiness: ResolverReadiness::Starting,
+            generation: 0,
         }
     }
 
@@ -158,10 +165,14 @@ impl Breaker {
                         probing: false,
                         probe_idx: 0,
                     });
+                    self.generation += 1;
+                    self.readiness = ResolverReadiness::Failed;
                     return Some(Event::Opened);
                 }
                 let from = self.current;
                 self.current = (self.current + 1) % self.providers;
+                self.generation += 1;
+                self.readiness = ResolverReadiness::ProviderChanged;
                 Some(Event::FailedOver {
                     from,
                     to: self.current,
@@ -181,6 +192,8 @@ impl Breaker {
             self.consecutive = 0;
             self.exhausted = 0;
             self.open = None;
+            self.generation += 1;
+            self.readiness = ResolverReadiness::ProviderChanged;
             return Some(Event::Closed);
         }
         open.interval = (open.interval * 2).min(PROBE_MAX);
@@ -189,6 +202,30 @@ impl Breaker {
         Some(Event::ProbeFailed {
             next_in: open.interval,
         })
+    }
+
+    fn finish_startup(&mut self, best: Option<(usize, u64)>, now: Instant) {
+        if let Some((index, latency_ms)) = best {
+            self.current = index;
+            self.readiness = ResolverReadiness::Ready { latency_ms };
+        } else {
+            self.readiness = ResolverReadiness::Failed;
+            self.open = Some(Open {
+                next_probe: now + PROBE_INITIAL,
+                interval: PROBE_INITIAL,
+                probing: false,
+                probe_idx: self.current,
+            });
+        }
+        self.generation += 1;
+    }
+
+    fn record_ready(&mut self, latency_ms: Option<u64>) {
+        if let Some(latency_ms) = latency_ms {
+            if !self.is_open() && !matches!(self.readiness, ResolverReadiness::Ready { .. }) {
+                self.readiness = ResolverReadiness::Ready { latency_ms };
+            }
+        }
     }
 }
 
@@ -347,6 +384,7 @@ pub fn provider_order(choice: &DnsChoice) -> Vec<(&'static str, DnsChoice)> {
     match choice {
         DnsChoice::Custom(_) => vec![("custom", choice.clone())],
         DnsChoice::Off => Vec::new(),
+        DnsChoice::Auto => BUILT_IN.to_vec(),
         built_in => {
             let mut v: Vec<(&'static str, DnsChoice)> = BUILT_IN
                 .iter()
@@ -402,14 +440,53 @@ impl FailoverResolver {
                     name,
                     client: Arc::new(client),
                 }),
-                Err(e) if i == 0 => return Err(e),
+                Err(e) if i == 0 && !matches!(choice, DnsChoice::Auto) => return Err(e),
                 Err(e) => tracing::warn!("dns: fallback provider {name} unavailable: {e:#}"),
             }
+        }
+        if providers.is_empty() {
+            bail!("no usable DoH providers configured");
         }
         Ok(Self::with_providers(
             providers.into_iter().map(|p| (p.name, p.client)).collect(),
             Arc::new(Instant::now),
         ))
+    }
+
+    /// Bounded rounds before interception opens. Only a fixed public DNS query is sent.
+    /// Auto prefers a verified network hint, otherwise the fastest responding provider.
+    /// Explicit built-in choices retain their ordered preference; Custom has a single provider.
+    pub fn prepare(&self, automatic: bool, preferred: Option<DnsProvider>, cancel: Option<&AtomicBool>) {
+        let query = health_query();
+        let best = if automatic {
+            self.probe_group(&query, 0).into_iter().min_by_key(|(index, ms)| {
+                (u64::from(preferred.is_none_or(|p| self.providers[*index].name != p.name())), *ms)
+            })
+        } else {
+            let primary = measure_provider(&self.providers[0], &query).map(|ms| (0, ms));
+            if primary.is_some() || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                primary
+            } else {
+                self.probe_group(&query, 1).into_iter().min_by_key(|(index, _)| *index)
+            }
+        };
+        Self::lock(&self.state).finish_startup(best, (self.clock)());
+        if let Some((index, ms)) = best {
+            tracing::info!("dns: provider {} ready in {ms} ms", self.providers[index].name);
+        } else {
+            tracing::warn!("dns: no provider answered the startup check; using system DNS until recovery");
+        }
+    }
+
+    fn probe_group(&self, query: &[u8], skip: usize) -> Vec<(usize, u64)> {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = self.providers.iter().enumerate().skip(skip).map(|(index, p)| {
+                (index, std::thread::Builder::new().spawn_scoped(scope, move || measure_provider(p, query)))
+            }).collect();
+            handles.into_iter().filter_map(|(index, handle)| {
+                handle.ok()?.join().ok().flatten().map(|ms| (index, ms))
+            }).collect()
+        })
     }
 
     fn with_providers(
@@ -433,7 +510,7 @@ impl FailoverResolver {
 
     /// Run the probe in a short-lived thread (at most one exists: the breaker hands out a single
     /// probe at a time). The query result is discarded; the client's query already passed.
-    fn spawn_probe(&self, idx: usize, query: Vec<u8>) {
+    fn spawn_probe(&self, idx: usize, generation: u64) {
         let (providers, state, clock) = (
             Arc::clone(&self.providers),
             Arc::clone(&self.state),
@@ -442,14 +519,11 @@ impl FailoverResolver {
         let spawned = std::thread::Builder::new()
             .name("karasu-dns-probe".into())
             .spawn(move || {
-                let outcome = match providers.get(idx) {
-                    Some(p) => classify(&p.client.resolve(&query)),
-                    None => Outcome::Failure,
-                };
-                finish_probe(&providers, &state, &*clock, outcome);
+                let latency = providers.get(idx).and_then(|p| measure_provider(p, &health_query()));
+                finish_probe(&providers, &state, &*clock, generation, latency);
             });
         if spawned.is_err() {
-            finish_probe(&self.providers, &self.state, &*self.clock, Outcome::Failure);
+            finish_probe(&self.providers, &self.state, &*self.clock, generation, None);
         }
     }
 }
@@ -458,9 +532,16 @@ fn finish_probe(
     providers: &[Provider],
     state: &Mutex<Breaker>,
     clock: &(dyn Fn() -> Instant + Send + Sync),
-    outcome: Outcome,
+    generation: u64,
+    latency: Option<u64>,
 ) {
-    let ev = FailoverResolver::lock(state).report_probe(outcome, clock());
+    let mut breaker = FailoverResolver::lock(state);
+    if breaker.generation != generation {
+        return;
+    }
+    let outcome = if latency.is_some() { Outcome::Success } else { Outcome::Failure };
+    let ev = breaker.report_probe(outcome, clock());
+    breaker.record_ready(latency);
     if let Some(ev) = ev {
         log_event(providers, ev);
     }
@@ -468,19 +549,30 @@ fn finish_probe(
 
 impl Resolver for FailoverResolver {
     fn resolve(&self, query_wire: &[u8]) -> Result<Vec<u8>> {
-        let admit = Self::lock(&self.state).admit((self.clock)());
+        let (admit, generation) = {
+            let mut breaker = Self::lock(&self.state);
+            (breaker.admit((self.clock)()), breaker.generation)
+        };
         match admit {
             Admit::Pass => bail!("secure DNS unavailable (circuit breaker open)"),
             Admit::Probe(i) => {
-                self.spawn_probe(i, query_wire.to_vec());
+                self.spawn_probe(i, generation);
                 bail!("secure DNS unavailable (probing in the background)")
             }
             Admit::Use(i) => {
                 let Some(p) = self.providers.get(i) else {
                     bail!("no DoH provider configured");
                 };
+                let start = Instant::now();
                 let result = p.client.resolve(query_wire);
-                let ev = Self::lock(&self.state).report(i, classify(&result), (self.clock)());
+                let mut breaker = Self::lock(&self.state);
+                if breaker.generation != generation {
+                    return result;
+                }
+                let ev = breaker.report(i, classify(&result), (self.clock)());
+                if breaker.current() == i && result.as_ref().is_ok_and(|wire| usable_answer(wire)) {
+                    breaker.record_ready(Some(elapsed_ms(start)));
+                }
                 if let Some(ev) = ev {
                     log_event(&self.providers, ev);
                 }
@@ -494,8 +586,60 @@ impl Resolver for FailoverResolver {
         ResolverStatus {
             breaker_open: b.is_open(),
             provider: self.providers.get(b.current()).map_or("", |p| p.name),
+            readiness: b.readiness,
         }
     }
+
+    fn poll(&self) {
+        let probe = {
+            let mut breaker = Self::lock(&self.state);
+            if !breaker.is_open() { return; }
+            match breaker.admit((self.clock)()) {
+                Admit::Probe(index) => Some((index, breaker.generation)),
+                _ => None,
+            }
+        };
+        if let Some((index, generation)) = probe {
+            self.spawn_probe(index, generation);
+        }
+    }
+}
+
+fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn health_query() -> Vec<u8> {
+    use hickory_proto::op::{Message, Query};
+    use hickory_proto::rr::{Name, RecordType};
+    let mut q = Message::query();
+    q.metadata.id = 0x4b44;
+    q.metadata.recursion_desired = true;
+    q.add_query(Query::query(Name::from_ascii("example.com.").expect("fixed health name"), RecordType::A));
+    q.to_vec().expect("fixed health query fits DNS wire format")
+}
+
+fn health_answer(wire: &[u8]) -> bool {
+    use hickory_proto::op::{Message, MessageType, ResponseCode};
+    use hickory_proto::rr::RData;
+    Message::from_vec(wire).is_ok_and(|m| {
+        m.metadata.message_type == MessageType::Response && m.metadata.response_code == ResponseCode::NoError
+            && m.answers.iter().any(|record| matches!(record.data, RData::A(_)))
+    })
+}
+
+fn measure_provider(provider: &Provider, query: &[u8]) -> Option<u64> {
+    let start = Instant::now();
+    let answer = provider.client.resolve(query).ok()?;
+    let ready = if provider.name == "custom" { usable_answer(&answer) } else { health_answer(&answer) };
+    ready.then_some(elapsed_ms(start))
+}
+
+fn usable_answer(wire: &[u8]) -> bool {
+    use hickory_proto::op::{Message, MessageType, ResponseCode};
+    Message::from_vec(wire).is_ok_and(|m| {
+        m.metadata.message_type == MessageType::Response && matches!(m.metadata.response_code, ResponseCode::NoError | ResponseCode::NXDomain)
+    })
 }
 
 #[cfg(test)]
@@ -511,7 +655,7 @@ mod resolver_tests {
         fn resolve(&self, _q: &[u8]) -> Result<Vec<u8>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.ok {
-                Ok(vec![1])
+                Ok(healthy_response())
             } else {
                 Err(anyhow::Error::new(TransportFailure("timeout".into())))
             }
@@ -523,6 +667,57 @@ mod resolver_tests {
             calls: AtomicUsize::new(0),
             ok,
         })
+    }
+
+    fn healthy_response() -> Vec<u8> {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{rdata::A, Name, RData, Record};
+        let mut m = Message::from_vec(&health_query()).unwrap();
+        m.metadata.message_type = MessageType::Response;
+        m.add_answer(Record::from_rdata(Name::from_ascii("example.com.").unwrap(), 60, RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 1)))));
+        m.to_vec().unwrap()
+    }
+
+    #[test]
+    fn startup_prefers_verified_network_hint_and_never_trusts_a_failed_hint() {
+        let a = scripted(true);
+        let b = scripted(true);
+        let c = scripted(false);
+        let r = FailoverResolver::with_providers(
+            vec![("cloudflare", a.clone()), ("google", b.clone()), ("quad9", c.clone())],
+            Arc::new(Instant::now),
+        );
+        assert_eq!(r.status().readiness, ResolverReadiness::Starting);
+        r.prepare(true, Some(DnsProvider::Google), None);
+        assert_eq!(r.status().provider, "google");
+        assert!(matches!(r.status().readiness, ResolverReadiness::Ready { .. }));
+        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(c.calls.load(Ordering::SeqCst), 1);
+        let r = FailoverResolver::with_providers(vec![("cloudflare", a), ("quad9", c)], Arc::new(Instant::now));
+        r.prepare(true, Some(DnsProvider::Quad9), None);
+        assert_eq!(r.status().provider, "cloudflare");
+    }
+
+    #[test]
+    fn failed_startup_passes_queries_without_repeating_timeouts() {
+        let a = scripted(false);
+        let r = FailoverResolver::with_providers(vec![("custom", a.clone())], Arc::new(Instant::now));
+        r.prepare(false, None, None);
+        assert_eq!(r.status().readiness, ResolverReadiness::Failed);
+        for _ in 0..5 { assert!(r.resolve(&health_query()).is_err()); }
+        assert_eq!(a.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn explicit_provider_does_not_contact_fallbacks_when_ready() {
+        let primary = scripted(true);
+        let fallback = scripted(true);
+        let r = FailoverResolver::with_providers(vec![("google", primary.clone()), ("quad9", fallback.clone())], Arc::new(Instant::now));
+        r.prepare(false, None, None);
+        assert_eq!(r.status().provider, "google");
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -558,7 +753,9 @@ mod resolver_tests {
             assert!(r.resolve(b"q").is_err());
         }
         assert_eq!(r.status().provider, "google");
-        assert_eq!(r.resolve(b"q").unwrap(), vec![1]);
+        assert_eq!(r.status().readiness, ResolverReadiness::ProviderChanged);
+        assert_eq!(r.resolve(b"q").unwrap(), healthy_response());
+        assert!(matches!(r.status().readiness, ResolverReadiness::Ready { .. }));
         assert!(!r.status().breaker_open);
     }
 }

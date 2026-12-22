@@ -167,7 +167,9 @@ function Start-Karasu([string[]]$ArgList, [string]$tag) {
     $out = Join-Path $work "exe-$tag.txt"
     $bat = Join-Path $work "exe-$tag.cmd"
     $q = ($ArgList | ForEach-Object { Quote-Arg $_ }) -join ' '
-    Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`n`"$exe`" $q > `"$out`" 2>&1"
+    # The exe path goes through the environment: a non-ASCII letter in the folder name would be lost in the ASCII .cmd.
+    $env:KARASU_VERIFY_EXE = $exe
+    Set-Content -Path $bat -Encoding ASCII -Value "@echo off`r`n`"%KARASU_VERIFY_EXE%`" $q > `"$out`" 2>&1"
     $p = Start-Process -FilePath $env:ComSpec -ArgumentList @('/d', '/c', "`"$bat`"") -WindowStyle Hidden -PassThru
     return @{ Proc = $p; Out = $out; Sw = [System.Diagnostics.Stopwatch]::StartNew() }
 }

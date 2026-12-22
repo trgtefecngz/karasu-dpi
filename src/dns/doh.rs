@@ -6,7 +6,7 @@
 //! `DnsChoice::Off` is rejected: callers should not construct a client when DoH is disabled.
 
 use std::io::Read;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Once;
 use std::time::Duration;
 
@@ -53,9 +53,7 @@ pub struct DohClient {
 
 impl std::fmt::Debug for DohClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DohClient")
-            .field("url", &self.url.as_str())
-            .finish()
+        f.debug_struct("DohClient").finish_non_exhaustive()
     }
 }
 
@@ -73,6 +71,7 @@ impl DohClient {
     pub fn new(choice: &DnsChoice) -> Result<DohClient> {
         let url_text = match choice {
             DnsChoice::Off => bail!("DoH is disabled (DnsChoice::Off)"),
+            DnsChoice::Auto => bail!("Auto DNS must select a concrete provider"),
             DnsChoice::Cloudflare => "https://1.1.1.1/dns-query",
             DnsChoice::Google => "https://8.8.8.8/dns-query",
             DnsChoice::Quad9 => "https://9.9.9.9/dns-query",
@@ -82,13 +81,8 @@ impl DohClient {
     }
 
     fn from_url(url_text: &str) -> Result<DohClient> {
-        let url = Url::parse(url_text).with_context(|| format!("invalid DoH URL {url_text:?}"))?;
-        if url.scheme() != "https" {
-            bail!("DoH URL must use https: {url_text:?}");
-        }
-        let host = url
-            .host_str()
-            .ok_or_else(|| anyhow!("DoH URL has no host: {url_text:?}"))?;
+        let url = validate_url(url_text)?;
+        let host = url.host_str().expect("validated URL has a host");
         install_crypto_provider();
         let mut builder = Client::builder()
             .timeout(TIMEOUT)
@@ -101,12 +95,13 @@ impl DohClient {
             let name = host;
             // Resolve once with the system resolver and pin the result.
             let port = url.port_or_known_default().unwrap_or(443);
-            let addrs: Vec<SocketAddr> = (name, port)
-                .to_socket_addrs()
-                .with_context(|| format!("cannot resolve DoH host {name}"))?
-                .collect();
+            let mut addrs: Vec<SocketAddr> = crate::cli::resolve_bounded(name, Duration::from_secs(2))
+                .context("cannot resolve DoH host within the bootstrap deadline")?;
+            for addr in &mut addrs {
+                addr.set_port(port);
+            }
             if addrs.is_empty() {
-                bail!("DoH host {name} resolved to no addresses");
+                bail!("DoH host resolved to no addresses");
             }
             builder = builder.resolve_to_addrs(name, &addrs);
         }
@@ -127,7 +122,7 @@ impl DohClient {
             .body(wire_query.clone())
             .send()
             .map_err(|e| {
-                anyhow::Error::new(TransportFailure(format!("DoH request failed: {e}")))
+                anyhow::Error::new(TransportFailure(format!("DoH request failed: {}", e.without_url())))
             })?;
         let status = resp.status();
         let ctype = resp
@@ -142,6 +137,16 @@ impl DohClient {
         let (restored, _) = rewrite_id(&body, original_id)?;
         Ok(restored)
     }
+}
+
+/// Validate a custom encrypted DNS endpoint without performing DNS or network requests.
+/// Errors never echo the user's URL, which can contain a private token.
+pub fn validate_url(text: &str) -> Result<Url> {
+    let url = Url::parse(text).context("invalid DoH URL")?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        bail!("DoH URL must use HTTPS and have a host");
+    }
+    Ok(url)
 }
 
 fn read_body(length: Option<u64>, body: impl Read) -> Result<Vec<u8>> {

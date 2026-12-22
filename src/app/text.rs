@@ -1,11 +1,13 @@
 //! Every sentence the panel shows, as pure functions of the [`View`].
 
-use super::control::{Note, Phase, View};
-use crate::auto::monitor::State;
+use super::control::{Note, Phase, ProfileNews, View};
+use crate::auto::monitor::{DnsActivity, PacketActivity, State};
 use crate::auto::select::{SiteResult, SiteState};
-use crate::config::{DnsChoice, Mode, StrategyChoice};
+use crate::config::{DnsChoice, IspChoice, Mode, StrategyChoice};
 use crate::engine::StrategyId;
-use crate::sites::{self, Site};
+use crate::net::isp::KnownIsp;
+use crate::net::netid::LinkKind;
+use crate::sites::{self, Site, SiteId};
 use std::collections::HashMap;
 
 /// The colour of the status and tray icon.
@@ -18,11 +20,41 @@ pub enum Tone {
     Error,
 }
 
+/// What the big button does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Connect,
+    Disconnect,
+    Retry,
+    /// End the running test or report.
+    Cancel,
+}
+
+/// Where the link in the status line leads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Headline {
-    pub title: &'static str,
-    pub detail: String,
+pub enum Jump {
+    None,
+    /// To this site.
+    Inspect(SiteId),
+    Test,
+    Sites,
+}
+
+/// The state of the connection in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Face {
     pub tone: Tone,
+    pub title: &'static str,
+    pub subtitle: String,
+    pub status: String,
+    pub jump: Jump,
+    pub action: Action,
+    pub action_text: &'static str,
+    /// The button is the thing to do now.
+    pub primary: bool,
+    /// Nothing runs, whatever the colour of the dot.
+    pub calm: bool,
 }
 
 /// Manual methods in the order Auto tries them, with a friendly name and what they do.
@@ -84,192 +116,381 @@ pub fn method_name(m: StrategyChoice) -> &'static str {
 pub fn dns_name(d: &DnsChoice) -> &'static str {
     match d {
         DnsChoice::Off => "Off",
+        DnsChoice::Auto => "Auto",
         DnsChoice::Cloudflare => "Cloudflare",
         DnsChoice::Google => "Google",
         DnsChoice::Quad9 => "Quad9",
-        DnsChoice::Custom(_) => "Custom",
+        DnsChoice::Custom(_) => "Custom DoH",
     }
 }
 
-pub fn headline(v: &View) -> Headline {
-    let h = |title, detail: &str, tone| Headline {
+pub fn provider_name(provider: &str) -> &str {
+    match provider {
+        "cloudflare" => "Cloudflare",
+        "google" => "Google",
+        "quad9" => "Quad9",
+        "custom" => "Custom DoH",
+        other => other,
+    }
+}
+
+/// The enabled sites that can be judged, and how they did.
+#[derive(Debug, Default)]
+pub struct Tally<'a> {
+    pub open: usize,
+    pub total: usize,
+    /// Did not open or did not answer.
+    pub closed: Vec<&'a Site>,
+    pub unchecked: usize,
+}
+
+pub fn tally(v: &View) -> Tally<'_> {
+    let index = ResultIndex::new(&v.results);
+    let mut t = Tally::default();
+    for site in v.sites.iter().filter(|s| s.probes_on()) {
+        t.total += 1;
+        match index.state(site) {
+            Some(SiteState::Open | SiteState::Opened) => t.open += 1,
+            Some(_) => t.closed.push(site),
+            None => t.unchecked += 1,
+        }
+    }
+    t
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Everything the panel and the tray say about the connection.
+pub fn face(v: &View) -> Face {
+    let profile = &v.active_profile;
+    let busy = |title, subtitle: &str, status: String| Face {
+        tone: Tone::Busy,
         title,
-        detail: detail.to_owned(),
-        tone,
+        subtitle: subtitle.to_owned(),
+        status,
+        jump: Jump::None,
+        action: Action::Disconnect,
+        action_text: "Cancel",
+        primary: false,
+        calm: false,
     };
-    let auto = v.method == StrategyChoice::Auto;
-    let nothing = v.mode == Mode::Targeted && !v.sites.iter().any(sites::Site::any_on);
+    let off = |tone, title, subtitle: &str, status: &str, jump| Face {
+        tone,
+        title,
+        subtitle: subtitle.to_owned(),
+        status: status.to_owned(),
+        jump,
+        action: Action::Connect,
+        action_text: "Connect",
+        primary: true,
+        calm: true,
+    };
+    let nothing = v.network.mode == Mode::Targeted && !v.sites.iter().any(Site::any_on);
+    let secure = v.network.dns != DnsChoice::Off;
     let state = match &v.phase {
+        Phase::InternetLost | Phase::On(State::Offline) => {
+            return off(
+                Tone::Warning,
+                "Disconnected",
+                "Internet connection lost",
+                "Connect again when the Internet is back",
+                Jump::None,
+            );
+        }
         Phase::Off if nothing => {
-            return h(
-                "Not connected",
-                "There is nothing to open. Add a site under My sites, or switch its addresses on.",
+            return off(
                 Tone::Off,
+                "Not connected",
+                "Your traffic is untouched.",
+                "No site is switched on",
+                Jump::Sites,
             );
         }
         Phase::Off => {
-            return h("Not connected", "Your traffic is untouched.", Tone::Off);
+            return off(
+                Tone::Off,
+                "Not connected",
+                "Your traffic is untouched.",
+                "Ready · Press Connect to start",
+                Jump::None,
+            );
         }
         Phase::Stopping { restart: true } => {
-            return h("Reconnecting", "Applying your choice.", Tone::Busy);
+            return busy(
+                "Reconnecting…",
+                "Applying your choice.",
+                format!("Applying {profile} profile…"),
+            );
         }
         Phase::Stopping { restart: false } => {
-            return h("Disconnecting", "Putting everything back.", Tone::Busy);
+            return Face {
+                action: Action::None,
+                action_text: "Disconnecting…",
+                ..busy("Disconnecting…", "Putting everything back.", "Stopping the engine…".to_owned())
+            };
         }
-        Phase::Diag { .. } => {
-            return h(
-                "Checking",
-                "Creating a diagnostics report. This takes up to two minutes.",
-                Tone::Busy,
-            );
+        Phase::Testing(stage) => {
+            return Face {
+                action: Action::Cancel,
+                action_text: "Cancel test",
+                ..busy(
+                    "Testing…",
+                    "The connection comes back as it was after the test.",
+                    format!("Stage {}/3: {}", stage.index() + 1, stage.name()),
+                )
+            };
+        }
+        Phase::Diag { step, total } => {
+            return Face {
+                action: Action::Cancel,
+                action_text: "Cancel report",
+                ..busy(
+                    "Creating report…",
+                    "This takes up to two minutes.",
+                    format!("Step {step} of {total}"),
+                )
+            };
         }
         Phase::On(s) => s,
     };
+    let t = tally(v);
+    let dns = match v.runtime.dns {
+        DnsActivity::Ready { latency_ms, .. } => format!(" · {latency_ms} ms DNS"),
+        DnsActivity::Failed { .. } => " · Secure DNS unavailable".to_owned(),
+        _ => String::new(),
+    };
+    let on = |tone, title, subtitle: String, status, jump| Face {
+        tone,
+        title,
+        subtitle,
+        status,
+        jump,
+        action: Action::Disconnect,
+        action_text: "Disconnect",
+        primary: false,
+        calm: false,
+    };
     match state {
-        State::Starting => h("Connecting", "Starting the engine.", Tone::Busy),
-        State::Searching if auto => h(
-            "Connecting",
-            "Looking for the method that works on your network. Larger site lists take longer.",
+        State::Starting if secure => busy(
+            "Connecting…",
+            "Starting Secure DNS & WinDivert…",
+            format!("Applying {profile} profile…"),
+        ),
+        State::Starting => busy(
+            "Connecting…",
+            "Starting WinDivert…",
+            format!("Applying {profile} profile…"),
+        ),
+        State::Searching if v.network.strategy == StrategyChoice::Auto => busy(
+            "Connecting…",
+            "Looking for the method that works on your network.",
+            "Long site lists take longer".to_owned(),
+        ),
+        State::Searching => busy(
+            "Connecting…",
+            "Checking the chosen method.",
+            format!("Trying {}", method_name(v.network.strategy)),
+        ),
+        State::Reconnecting => Face {
+            tone: Tone::Warning,
+            ..busy(
+                "Reconnecting…",
+                "Checking the network and Secure DNS.",
+                format!("Detecting network · {profile}…"),
+            )
+        },
+        State::Active | State::NotBlocked if nothing => on(
+            Tone::Warning,
+            "Connected",
+            "There is nothing to open. Add a site, or switch one on.".to_owned(),
+            "No site is switched on".to_owned(),
+            Jump::Sites,
+        ),
+        State::Active | State::NotBlocked if !t.closed.is_empty() => on(
+            Tone::Warning,
+            if t.open == 0 { "Not getting through" } else { "Partially reachable" },
+            format!("{} did not open.", plural(t.closed.len(), "enabled site", "enabled sites")),
+            match t.closed[..] {
+                [one] => format!("{} unreachable", one.title()),
+                _ => format!("{} / {} sites reachable", t.open, t.total),
+            },
+            Jump::Inspect(t.closed[0].id()),
+        ),
+        State::Active | State::NotBlocked => {
+            let failed = matches!(v.runtime.dns, DnsActivity::Failed { .. });
+            on(
+                if failed { Tone::Warning } else { Tone::Good },
+                "Connected",
+                match (state, v.network.mode) {
+                    (State::NotBlocked, _) => "Your sites open without a DPI method.",
+                    (_, Mode::General) => "DPI bypass active on every site.",
+                    (_, Mode::Targeted) => "DPI bypass active on selected sites.",
+                }
+                .to_owned(),
+                if t.total == 0 || t.unchecked == t.total {
+                    format!("Running{dns}")
+                } else {
+                    format!("{} / {} sites reachable{dns}", t.open, t.total)
+                },
+                Jump::None,
+            )
+        }
+        State::NoneWorks => {
+            let unreachable = !v.results.is_empty() && v.results.iter().all(|r| r.state == SiteState::Unjudged);
+            on(
+                Tone::Warning,
+                "Not getting through",
+                if unreachable && !secure {
+                    "No site could be reached. Switching Secure DNS on may help."
+                } else if unreachable {
+                    "No site could be reached. It keeps checking the connection."
+                } else if v.network.strategy == StrategyChoice::Auto {
+                    "No method opened your blocked sites. It keeps trying by itself."
+                } else {
+                    "This method does not open your blocked sites. Try Auto."
+                }
+                .to_owned(),
+                format!("{} / {} sites reachable{dns}", t.open, t.total),
+                Jump::Test,
+            )
+        }
+        State::Failed(m) => Face {
+            tone: Tone::Error,
+            title: "Connection failed",
+            subtitle: short_failure(m),
+            status: match win32_code(m) {
+                Some(c) => format!("Driver error {c} · Run a health check"),
+                None => "Run a health check".to_owned(),
+            },
+            jump: Jump::Test,
+            action: Action::Retry,
+            action_text: "Retry Connect",
+            primary: true,
+            calm: false,
+        },
+        State::Offline => unreachable!("handled above"),
+    }
+}
+
+/// The Secure DNS choice in one line, with its state.
+pub fn dns_state(v: &View) -> (String, Tone) {
+    let chosen = dns_name(&v.network.dns);
+    match v.runtime.dns {
+        DnsActivity::Off => ("Off · System DNS".to_owned(), Tone::Off),
+        DnsActivity::Inactive if v.network.dns == DnsChoice::Off => ("Off · System DNS".to_owned(), Tone::Off),
+        DnsActivity::Inactive => ("Starts when connected".to_owned(), Tone::Off),
+        DnsActivity::Starting => ("Starting…".to_owned(), Tone::Busy),
+        DnsActivity::Ready { provider, latency_ms } => {
+            let name = provider_name(provider);
+            let via = if name == chosen { String::new() } else { format!("{name} · ") };
+            (format!("Ready · {via}{latency_ms} ms"), Tone::Good)
+        }
+        DnsActivity::ProviderChanged { provider } => {
+            (format!("{} · Re-checking…", provider_name(provider)), Tone::Warning)
+        }
+        DnsActivity::Failed { provider: "" } => ("No provider answered".to_owned(), Tone::Error),
+        DnsActivity::Failed { provider } => (format!("{} unreachable", provider_name(provider)), Tone::Error),
+    }
+}
+
+/// What the chosen method does now: for the small field, and for the Network page.
+pub fn method_state(v: &View) -> (String, String, Tone) {
+    let auto = v.network.strategy == StrategyChoice::Auto;
+    match (v.runtime.packets, &v.phase) {
+        (PacketActivity::Dpi(s), Phase::On(State::Active)) if auto => (
+            format!("Active: {}", strategy_name(s)),
+            format!("Active via Auto: {}", strategy_name(s)),
             Tone::Busy,
         ),
-        State::Searching => h("Connecting", "Checking the chosen method.", Tone::Busy),
-        State::Active | State::NotBlocked if nothing => h(
-            "Connected",
-            "There is nothing to open. Add a site under My sites, or switch its addresses on.",
-            Tone::Warning,
+        (PacketActivity::Dpi(_), Phase::On(State::Active)) => {
+            ("Active · Manual".to_owned(), "Active · Chosen by hand".to_owned(), Tone::Busy)
+        }
+        (_, Phase::On(State::NotBlocked)) => {
+            ("Not needed now".to_owned(), "Not needed: your sites open without it".to_owned(), Tone::Off)
+        }
+        _ if auto => (
+            "Picks what works".to_owned(),
+            "Finds the one that works on your network".to_owned(),
+            Tone::Off,
         ),
-        State::Active => Headline {
-            title: "Connected",
-            detail: match v.strategy {
-                Some(s) if auto => format!("Auto picked \"{}\".{}", strategy_name(s), open_of(v)),
-                Some(s) => format!("Using \"{}\".{}", strategy_name(s), open_of(v)),
-                None => open_of(v).trim_start().to_owned(),
-            },
-            tone: Tone::Good,
-        },
-        State::NotBlocked => h(
-            "Connected",
-            &format!(
-                "Sites that answered open without a DPI method.{}{}",
-                if v.dns != DnsChoice::Off {
-                    " Secure DNS is enabled."
-                } else {
-                    ""
-                },
-                open_of(v)
-            ),
-            Tone::Good,
-        ),
-        State::NoneWorks if unreachable(v) && v.dns == DnsChoice::Off => h(
-            "Not getting through",
-            "No site could be judged during the check. Switching Secure DNS on may help.",
-            Tone::Warning,
-        ),
-        State::NoneWorks if unreachable(v) => h(
-            "Not getting through",
-            "No site could be judged during the check. It keeps checking the connection.",
-            Tone::Warning,
-        ),
-        State::NoneWorks if auto => h(
-            "Not getting through",
-            "No method opened your blocked sites. It keeps trying by itself.",
-            Tone::Warning,
-        ),
-        State::NoneWorks => h(
-            "Not getting through",
-            "This method does not open your blocked sites. Try Auto.",
-            Tone::Warning,
-        ),
-        State::Offline => h(
-            "No internet",
-            "It continues by itself when the connection is back.",
-            Tone::Warning,
-        ),
-        State::Failed(m) => Headline {
-            title: "Could not start",
-            detail: explain_failure(m),
-            tone: Tone::Error,
-        },
+        _ => ("Manual choice".to_owned(), "Chosen by hand".to_owned(), Tone::Off),
     }
 }
 
-/// Counts describe the entire list, including sites without a verdict.
-fn open_of(v: &View) -> String {
-    if v.sites.is_empty() {
-        return String::new();
-    }
-    let index = ResultIndex::new(&v.results);
-    let mut open = 0;
-    let mut unjudged = 0;
-    for site in &v.sites {
-        if !site.probes_on() {
-            continue;
-        }
-        match index.state(site) {
-            Some(SiteState::Open | SiteState::Opened) => open += 1,
-            Some(SiteState::NotOpened) => {}
-            Some(SiteState::Unjudged | SiteState::Partial) | None => unjudged += 1,
-        }
-    }
-    let mut detail = format!(" {open} of {} sites open.", v.sites.len());
-    if unjudged != 0 {
-        detail.push_str(&format!(" {unjudged} without a verdict."));
-    }
-    detail
+/// The providers the user can name, and how the config stores them.
+pub const ISPS: [(&str, Option<&str>); 7] = [
+    ("Auto-detect ISP", None),
+    ("TurkNet", Some("turknet")),
+    ("Türk Telekom (TTNET)", Some("ttnet")),
+    ("Superonline", Some("superonline")),
+    ("Vodafone", Some("vodafone")),
+    ("Kablonet", Some("kablonet")),
+    ("Other", Some("other")),
+];
+
+/// The place of a stored provider in [`ISPS`]; `None` for one the list does not offer.
+pub fn isp_index(choice: &IspChoice) -> Option<usize> {
+    let IspChoice::Manual(name) = choice else {
+        return Some(0);
+    };
+    let known = KnownIsp::from_name(name)?;
+    ISPS.iter()
+        .position(|(_, stored)| stored.and_then(KnownIsp::from_name) == Some(known))
 }
 
-/// No site of the list can be reached, so it is not about the method.
-fn unreachable(v: &View) -> bool {
-    !v.results.is_empty() && v.results.iter().all(|r| r.state == SiteState::Unjudged)
+pub fn link_name(l: LinkKind) -> &'static str {
+    match l {
+        LinkKind::WiFi => "Wi-Fi",
+        LinkKind::Ethernet => "Ethernet",
+        LinkKind::Mobile => "Mobile",
+        LinkKind::Other => "Other network",
+    }
 }
 
 /// Index exact site identities, independent of fallback and overlapping hostnames.
-pub struct ResultIndex<'a>(HashMap<&'a str, SiteState>);
+pub struct ResultIndex<'a> {
+    ids: HashMap<&'a sites::SiteId, SiteState>,
+    legacy_names: HashMap<&'a str, SiteState>,
+}
 
 impl<'a> ResultIndex<'a> {
     pub fn new(results: &'a [SiteResult]) -> Self {
-        Self(results.iter().map(|r| (r.name.as_str(), r.state)).collect())
+        Self {
+            ids: results.iter().filter_map(|r| r.id.as_ref().map(|id| (id, r.state))).collect(),
+            legacy_names: results.iter().filter(|r| r.id.is_none()).map(|r| (r.name.as_str(), r.state)).collect(),
+        }
     }
 
     fn state(&self, site: &Site) -> Option<SiteState> {
-        self.0.get(site.name.as_str()).copied()
+        self.ids.get(&site.id()).or_else(|| self.legacy_names.get(site.name.as_str())).copied()
     }
 
-    /// How a site did in the last search, and whether that is bad news.
-    pub fn label(&self, site: &Site) -> (&'static str, bool) {
+    /// How a site did in the last search.
+    pub fn label(&self, site: &Site) -> (&'static str, Tone) {
+        if !site.enabled() {
+            return ("Idle", Tone::Off);
+        }
         if !site.probes_on() {
-            return ("Check address is off", false);
+            return ("Main address off", Tone::Off);
         }
         match self.state(site) {
-            Some(SiteState::Open) => ("Opens without DPI method", false),
-            Some(SiteState::Opened) => ("Opened by the app", false),
-            Some(SiteState::NotOpened) => ("Could not open", true),
-            Some(SiteState::Partial) => ("Only some check addresses open", true),
-            Some(SiteState::Unjudged) => ("No verdict from the check", true),
-            None => ("Not checked", false),
+            Some(SiteState::Open | SiteState::Opened) => ("Reachable", Tone::Good),
+            Some(SiteState::NotOpened) => ("Not opened", Tone::Warning),
+            Some(SiteState::Partial) => ("Partly open", Tone::Warning),
+            Some(SiteState::Unjudged) => ("No answer", Tone::Warning),
+            None => ("Not checked", Tone::Off),
         }
-    }
-}
-
-/// The second line of a site's card.
-pub fn site_detail(site: &Site) -> String {
-    let all = site.addresses();
-    let on = all.iter().filter(|a| a.on).count();
-    let s = if all.len() == 1 { "" } else { "es" };
-    if on < all.len() {
-        format!("{on} of {} address{s} on", all.len())
-    } else if site.known() {
-        format!("{on} known address{s}")
-    } else if !site.scanned() {
-        "Looks for more when connected".to_owned()
-    } else {
-        format!("{on} address{s}")
     }
 }
 
 pub fn note(n: &Note) -> String {
     match n {
         Note::ReportSaved => "Report saved. Its folder is open.".to_owned(),
+        Note::ReportCancelled => "Report cancelled.".to_owned(),
+        Note::TestDone => "Connection test complete.".to_owned(),
+        Note::TestCancelled => "Test cancelled. Restored the previous state.".to_owned(),
         Note::ReportFailed(e) => match win32_code(e) {
             Some(c) => format!("The report could not be written (error {c})."),
             None => "The report could not be written. See the logs.".to_owned(),
@@ -278,6 +499,33 @@ pub fn note(n: &Note) -> String {
             "Start with Windows could not be changed. See the logs.".to_owned()
         }
         Note::NotSaved => "This choice could not be saved for next time.".to_owned(),
+        Note::InvalidDns => "Enter a valid HTTPS DNS endpoint.".to_owned(),
+        Note::Discovered(0) => "No new addresses found.".to_owned(),
+        Note::Discovered(1) => "1 address found for review.".to_owned(),
+        Note::Discovered(n) => format!("{n} addresses found for review."),
+        Note::ProfileRefused(why) => (*why).to_owned(),
+        Note::Profile(news, name) => match news {
+            ProfileNews::Used => format!("Profile: {name}"),
+            ProfileNews::Detected => format!("Network recognised. Profile: {name}"),
+            ProfileNews::Created => format!("Created profile \"{name}\""),
+            ProfileNews::Renamed => format!("Renamed to \"{name}\""),
+            ProfileNews::Saved => format!("Saved current settings to \"{name}\""),
+            ProfileNews::Deleted => format!("Deleted \"{name}\". Using Default."),
+        },
+        Note::DiscoverFailed => "The site did not answer. Connect, then try again.".to_owned(),
+    }
+}
+
+pub fn note_tone(n: &Note) -> Tone {
+    match n {
+        Note::TestDone | Note::ReportSaved => Tone::Good,
+        Note::Profile(ProfileNews::Used | ProfileNews::Detected, _) => Tone::Busy,
+        Note::Profile(ProfileNews::Deleted, _) => Tone::Error,
+        Note::Profile(..) => Tone::Good,
+        Note::Discovered(0) | Note::TestCancelled | Note::ReportCancelled => Tone::Off,
+        Note::Discovered(_) => Tone::Busy,
+        Note::InvalidDns | Note::ProfileRefused(_) | Note::DiscoverFailed => Tone::Warning,
+        Note::NotSaved | Note::ReportFailed(_) | Note::AutostartFailed => Tone::Error,
     }
 }
 
@@ -294,6 +542,24 @@ pub fn win32_code(text: &str) -> Option<u32> {
                 .unwrap_or(rest.len());
             rest[..end].parse().ok()
         })
+}
+
+/// A failure of the engine in at most two short lines.
+fn short_failure(message: &str) -> String {
+    let Some(code) = win32_code(message) else {
+        return "The engine stopped. The logs have the details.".to_owned();
+    };
+    let what = match code {
+        2 | 3 => "The network driver file is missing",
+        5 => "Windows denied access to the network driver",
+        225 | 226 | 1257 => "Security software blocked the network driver",
+        654 => "Another app uses a different version of the driver",
+        1058 | 1060 => "The network driver's service is off or missing",
+        577 | 1275 => "Windows blocked the network driver",
+        1753 => "The Windows filtering service is switched off",
+        _ => "The network driver could not start",
+    };
+    format!("{what} (code {code}).")
 }
 
 /// A failure of the engine in plain words, with the code for a bug report.
@@ -323,15 +589,24 @@ mod tests {
     fn view(phase: Phase) -> View {
         View {
             phase,
-            mode: Mode::Targeted,
-            method: StrategyChoice::Auto,
-            dns: DnsChoice::Cloudflare,
+            network: crate::config::Config::default().network_settings(),
+            preferences: crate::config::Preferences::default(),
             sites: sites::prefilled(),
+            lists_taken: 0,
             results: Vec::new(),
+            discovering: None,
             autostart: false,
             strategy: None,
-            dns_down: false,
+            runtime: crate::auto::monitor::RuntimeStatus::default(),
+            comparison: None,
             note: None,
+            note_count: 0,
+            profiles: vec!["Default".to_owned()],
+            active_profile: "Default".to_owned(),
+            profile_changed: false,
+            auto_profile: false,
+            link: None,
+            custom_dns: None,
         }
     }
 
@@ -354,6 +629,9 @@ mod tests {
         for code in [2, 5, 225, 577, 654, 1060, 1257, 1275, 1753, 4242] {
             let t = explain_failure(&format!("WinDivertOpen failed: win32 error {code}"));
             assert!(t.ends_with(&format!("(error {code})")), "{t}");
+            // Two lines of the small panel.
+            let t = short_failure(&format!("win32 error {code}"));
+            assert!(t.contains(&code.to_string()) && t.len() <= 70, "{t}");
         }
         assert!(!explain_failure("internal error").contains("internal"));
     }
@@ -370,114 +648,121 @@ mod tests {
     fn an_empty_list_says_that_there_is_nothing_to_open() {
         for phase in [Phase::Off, Phase::On(State::NotBlocked)] {
             let mut v = view(phase);
-            assert!(!headline(&v).detail.contains("nothing"));
+            assert_eq!(face(&v).jump, Jump::None);
             v.sites.clear();
-            assert!(headline(&v).detail.contains("My sites"));
-            v.mode = Mode::General;
-            assert!(!headline(&v).detail.contains("nothing"));
+            assert_eq!(face(&v).jump, Jump::Sites);
+            v.network.mode = Mode::General;
+            assert_eq!(face(&v).jump, Jump::None);
+        }
+    }
+
+    fn result(name: &str, state: SiteState) -> SiteResult {
+        SiteResult {
+            id: None,
+            name: name.to_owned(),
+            probes: Vec::new(),
+            hosts: Vec::new(),
+            open_hosts: Vec::new(),
+            unjudged_hosts: Vec::new(),
+            own: false,
+            state,
+            measurement: None,
         }
     }
 
     #[test]
     fn the_result_is_shown_per_site() {
-        let r = |name: &str, host: &str, state| SiteResult {
-            name: name.to_owned(),
-            probes: vec![host.to_owned()],
-            hosts: vec![host.to_owned()],
-            open_hosts: Vec::new(),
-            unjudged_hosts: Vec::new(),
-            own: false,
-            state,
-        };
         let mut v = view(Phase::On(State::Active));
-        v.strategy = Some(StrategyId::Disorder);
-        v.results = vec![
-            r("Discord", "gateway.discord.gg", SiteState::Opened),
-            r("Roblox", "www.roblox.com", SiteState::Open),
-            r("Pastebin", "pastebin.com", SiteState::NotOpened),
-            r("archive.today", "archive.ph", SiteState::Unjudged),
-        ];
-        let d = headline(&v).detail;
-        assert_eq!(
-            d,
-            "Auto picked \"Split, reversed\". 2 of 6 sites open. 3 without a verdict."
-        );
+        v.runtime.dns = DnsActivity::Ready { provider: "cloudflare", latency_ms: 14 };
+        v.results = v.sites.iter().map(|s| result(&s.name, SiteState::Opened)).collect();
+        let f = face(&v);
+        assert_eq!((f.title, f.tone), ("Connected", Tone::Good));
+        assert_eq!(f.status, "6 / 6 sites reachable · 14 ms DNS");
+        // One that did not open is named, by the title the user gave it.
+        v.results[3].state = SiteState::Unjudged;
+        v.sites[3].set_label("Notes");
+        let f = face(&v);
+        assert_eq!((f.title, f.tone), ("Partially reachable", Tone::Warning));
+        assert_eq!((f.subtitle.as_str(), f.status.as_str()), ("1 enabled site did not open.", "Notes unreachable"));
+        assert_eq!(f.jump, Jump::Inspect(v.sites[3].id()));
+        v.results[4].state = SiteState::NotOpened;
+        assert_eq!(face(&v).status, "4 / 6 sites reachable");
+        // A site that is switched off counts nowhere.
+        v.sites[3].set_enabled(false);
+        assert_eq!((tally(&v).open, tally(&v).total), (4, 5));
         let index = ResultIndex::new(&v.results);
         let of = |i: usize| index.label(&v.sites[i]);
-        assert_eq!(of(0), ("Opened by the app", false));
-        assert_eq!(of(1), ("Opens without DPI method", false));
-        assert_eq!(of(2), ("Not checked", false));
-        assert_eq!(of(3), ("Could not open", true));
-        assert_eq!(of(5), ("No verdict from the check", true));
+        assert_eq!(of(0), ("Reachable", Tone::Good));
+        assert_eq!(of(3), ("Idle", Tone::Off));
+        assert_eq!(of(4), ("Not opened", Tone::Warning));
+        assert_eq!(ResultIndex::new(&[]).label(&v.sites[0]), ("Not checked", Tone::Off));
         // Nothing can be reached: not the method's fault.
         v.phase = Phase::On(State::NoneWorks);
-        assert!(headline(&v).detail.starts_with("No method"));
+        assert!(face(&v).subtitle.starts_with("No method"));
         v.results.retain(|r| r.state == SiteState::Unjudged);
-        assert!(headline(&v).detail.contains("No site could be judged"));
-        v.dns = DnsChoice::Off;
-        assert!(headline(&v).detail.contains("Secure DNS"));
-        // General mode with an empty list: no count of sites the user does not have.
-        v.phase = Phase::On(State::NotBlocked);
-        v.mode = Mode::General;
-        assert!(headline(&v).detail.contains("0 of 6 sites open"));
-        v.sites.clear();
-        assert!(!headline(&v).detail.contains("sites open."));
-        // An own site that answers only as www.
-        let mut l = Vec::new();
-        sites::add(&mut l, "mine.example").unwrap();
-        let www = [r("mine.example", "www.mine.example", SiteState::Opened)];
-        assert_eq!(
-            ResultIndex::new(&www).label(&l[0]),
-            ("Opened by the app", false)
-        );
+        assert!(face(&v).subtitle.contains("No site could be reached"));
+        v.network.dns = DnsChoice::Off;
+        assert!(face(&v).subtitle.contains("Secure DNS"));
         // Exact card identity prevents a child domain's success from counting for its parent.
+        let mut l = Vec::new();
         sites::add(&mut l, "child.other.example").unwrap();
         sites::add(&mut l, "other.example").unwrap();
-        let child = [r(
-            "child.other.example",
-            "child.other.example",
-            SiteState::Opened,
-        )];
-        assert_eq!(
-            ResultIndex::new(&child).label(&l[0]),
-            ("Not checked", false)
-        );
-        assert_eq!(
-            ResultIndex::new(&child).label(&l[1]),
-            ("Opened by the app", false)
-        );
-        l.remove(0);
-        l.remove(0);
-        l[0].switch("mine.example", false);
-        assert_eq!(
-            ResultIndex::new(&[]).label(&l[0]),
-            ("Check address is off", false)
-        );
+        let child = [result("child.other.example", SiteState::Opened)];
+        let index = ResultIndex::new(&child);
+        assert_eq!((index.label(&l[0]).0, index.label(&l[1]).0), ("Not checked", "Reachable"));
+        l[0].switch("other.example", false);
+        assert_eq!(index.label(&l[0]).0, "Main address off");
     }
 
     #[test]
-    fn a_card_counts_its_addresses() {
-        let mut l = sites::prefilled();
-        assert_eq!(site_detail(&l[0]), "28 known addresses");
-        assert_eq!(site_detail(&l[3]), "1 known address");
-        l[0].switch("discord.media", false);
-        assert_eq!(site_detail(&l[0]), "27 of 28 addresses on");
-        sites::add(&mut l, "mine.example").unwrap();
-        assert_eq!(site_detail(&l[0]), "Looks for more when connected");
-        l[0].scan_done(Vec::new());
-        assert_eq!(site_detail(&l[0]), "1 address");
-    }
-
-    #[test]
-    fn headline_follows_the_phase() {
-        assert_eq!(headline(&view(Phase::Off)).tone, Tone::Off);
+    fn a_method_is_claimed_only_while_it_acts() {
         let mut v = view(Phase::On(State::Active));
-        v.strategy = Some(StrategyId::Disorder);
-        let h = headline(&v);
-        assert_eq!((h.title, h.tone), ("Connected", Tone::Good));
-        assert!(h.detail.contains("Split, reversed"));
-        let h = headline(&view(Phase::On(State::Failed("win32 error 1275".into()))));
-        assert_eq!(h.tone, Tone::Error);
-        assert!(h.detail.contains("1275"));
+        v.runtime.packets = PacketActivity::Dpi(StrategyId::Disorder);
+        assert_eq!(method_state(&v).1, "Active via Auto: Split, reversed");
+        assert!(face(&v).subtitle.contains("bypass active on selected"));
+        v.phase = Phase::On(State::NotBlocked);
+        v.runtime.packets = PacketActivity::PassThrough;
+        assert!(!face(&v).subtitle.contains("bypass active"));
+        assert!(!method_state(&v).0.starts_with("Active"));
+        v.phase = Phase::Off;
+        v.runtime = crate::auto::monitor::RuntimeStatus::inactive(true);
+        assert_eq!(dns_state(&v), ("Starts when connected".to_owned(), Tone::Off));
+        v.runtime.dns = DnsActivity::Ready { provider: "google", latency_ms: 9 };
+        assert_eq!(dns_state(&v).0, "Ready · Google · 9 ms", "not the chosen one");
+    }
+
+    #[test]
+    fn stored_providers_find_their_row() {
+        let of = |n: &str| isp_index(&IspChoice::Manual(n.into()));
+        assert_eq!(isp_index(&IspChoice::Auto), Some(0));
+        assert_eq!((of("ttnet"), of("Turkcell"), of("turksat")), (Some(2), Some(3), Some(5)));
+        assert_eq!((of("Millenicom"), of("nonsense")), (None, None));
+        for (i, (_, stored)) in ISPS.iter().enumerate().skip(1) {
+            assert_eq!(of(stored.unwrap()), Some(i));
+        }
+    }
+
+    #[test]
+    fn every_state_has_a_button_that_fits() {
+        for (phase, title, tone, action) in [
+            (Phase::Off, "Not connected", Tone::Off, Action::Connect),
+            (Phase::InternetLost, "Disconnected", Tone::Warning, Action::Connect),
+            (Phase::On(State::Starting), "Connecting…", Tone::Busy, Action::Disconnect),
+            (Phase::On(State::Searching), "Connecting…", Tone::Busy, Action::Disconnect),
+            (Phase::On(State::Reconnecting), "Reconnecting…", Tone::Warning, Action::Disconnect),
+            (Phase::On(State::Active), "Connected", Tone::Good, Action::Disconnect),
+            (Phase::On(State::NoneWorks), "Not getting through", Tone::Warning, Action::Disconnect),
+            (Phase::On(State::Failed("win32 error 1275".into())), "Connection failed", Tone::Error, Action::Retry),
+            (Phase::Stopping { restart: true }, "Reconnecting…", Tone::Busy, Action::Disconnect),
+            (Phase::Stopping { restart: false }, "Disconnecting…", Tone::Busy, Action::None),
+            (Phase::Testing(crate::compare::Stage::DnsOnly), "Testing…", Tone::Busy, Action::Cancel),
+            (Phase::Diag { step: 1, total: 9 }, "Creating report…", Tone::Busy, Action::Cancel),
+        ] {
+            let f = face(&view(phase.clone()));
+            assert_eq!((f.title, f.tone, f.action), (title, tone, action), "{phase:?}");
+        }
+        let f = face(&view(Phase::InternetLost));
+        assert_eq!(f.subtitle, "Internet connection lost");
+        assert!(face(&view(Phase::On(State::Failed("win32 error 1275".into())))).subtitle.contains("1275"));
     }
 }

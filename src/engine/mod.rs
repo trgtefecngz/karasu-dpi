@@ -10,7 +10,7 @@ pub mod udp;
 pub use stats::StatsSnapshot;
 pub use strategy::StrategyId;
 
-use crate::config::{DnsChoice, Mode};
+use crate::config::{DnsChoice, DnsProvider, Mode};
 
 /// Everything the packet loop needs to know; swappable at runtime via `Engine::set_options`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +29,8 @@ pub struct EngineOptions {
     pub udp_fake: bool,
     /// Encrypted DNS provider; `Off` leaves DNS alone. Fixed at engine start.
     pub dns: DnsChoice,
+    /// A previously verified automatic provider for this network; always rechecked.
+    pub dns_preferred: Option<DnsProvider>,
     /// Pass-through: every packet is re-injected unchanged (DNS interception keeps working).
     /// Used by auto-select to measure the network without a strategy.
     pub paused: bool,
@@ -44,6 +46,7 @@ impl Default for EngineOptions {
             quic_block: true,
             udp_fake: false,
             dns: DnsChoice::Off,
+            dns_preferred: None,
             paused: false,
         }
     }

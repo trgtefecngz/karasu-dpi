@@ -82,6 +82,10 @@ pub trait Prober: Sync {
     /// Send a browser-sized ClientHello (about 1.7 KB, the name in the second segment) and see
     /// whether a TLS record comes back. See [`cli::probe_large`].
     fn probe_large(&self, host: &str, timeout: Duration) -> ProbeResult;
+    /// Independent transport evidence when DNS or the control hosts cannot be reached.
+    fn internet_transport_ok(&self, _timeout: Duration) -> bool {
+        false
+    }
 }
 
 /// Real prober over `cli::probe`.
@@ -94,6 +98,26 @@ impl Prober for NetProber {
 
     fn probe_large(&self, host: &str, timeout: Duration) -> ProbeResult {
         cli::probe_large(host, timeout).result
+    }
+
+    fn internet_transport_ok(&self, timeout: Duration) -> bool {
+        use std::net::{SocketAddr, TcpStream};
+        // The same known public resolver IPs used by Secure DNS, with no DNS lookup or payload.
+        let endpoints: [SocketAddr; 3] = [
+            "1.1.1.1:443".parse().unwrap(),
+            "8.8.8.8:443".parse().unwrap(),
+            "[2620:fe::fe]:443".parse().unwrap(),
+        ];
+        std::thread::scope(|scope| {
+            let probes: Vec<_> = endpoints.iter().map(|addr| {
+                scope.spawn(move || TcpStream::connect_timeout(addr, timeout).is_ok())
+            }).collect();
+            let mut reachable = false;
+            for probe in probes {
+                reachable |= probe.join().unwrap_or(false);
+            }
+            reachable
+        })
     }
 }
 

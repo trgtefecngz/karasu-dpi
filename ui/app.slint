@@ -1,0 +1,217 @@
+// What the pages show and what they can ask for. Rust (src/app/mod.rs) fills and answers this.
+import { Tone } from "theme.slint";
+
+export enum Action { none, connect, disconnect, retry, cancel }
+export enum Jump { none, inspect, test, sites }
+
+export struct SiteRow {
+    index: int,
+    title: string,
+    letter: string,
+    category: int,
+    review: int,
+    addresses: string,
+    status: string,
+    tone: Tone,
+    on: bool,
+}
+
+export struct AddressRow {
+    host: string,
+    kind: string,
+    custom: bool,
+    editable: bool,
+    removable: bool,
+    on: bool,
+}
+
+export struct StageCard {
+    name: string,
+    metric: string,
+    detail: string,
+    running: bool,
+    best: bool,
+}
+
+export struct Cell {
+    text: string,
+    tone: Tone,
+}
+
+export struct TestRow {
+    site: string,
+    cells: [Cell],
+}
+
+export global App {
+    in property <string> version;
+    // The window is on screen; nothing animates while it is not.
+    in-out property <bool> open;
+    in-out property <bool> advanced;
+    in-out property <int> tab;
+    // Goes up with every change of page, for the slide.
+    in-out property <int> pane-serial;
+    in-out property <int> pane-direction;
+    in-out property <int> scroll-steps;
+
+    // ---- connection ----
+    in property <Tone> tone;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> status;
+    in property <Jump> jump;
+    in property <string> action-text;
+    in property <Action> action;
+    in property <bool> action-primary;
+    // A failed start is tried again by itself; this ends it.
+    in property <bool> can-give-up;
+    in property <bool> busy;
+    // The state is no news, so the ring stays neutral.
+    in property <bool> calm-ring;
+    // False while a test or report runs or the engine stops for good.
+    in property <bool> can-change: true;
+    in property <bool> can-retry;
+    callback act(Action);
+    callback follow(Jump);
+
+    // ---- the four fields of the small panel ----
+    in property <string> sites-value;
+    in property <Tone> sites-tone;
+    in property <string> dns-value;
+    in property <string> dns-detail;
+    in property <Tone> dns-tone;
+    in property <string> method-value;
+    in property <string> method-detail;
+    in property <Tone> method-tone;
+    // The same in more words, for the Network page.
+    in property <string> method-note;
+    in property <string> test-value;
+    in property <string> test-detail;
+    in property <Tone> test-tone;
+
+    // ---- network ----
+    in property <[string]> profiles;
+    in property <int> profile: -1;
+    in property <string> profile-name;
+    in property <string> profile-detail;
+    in property <bool> profile-changed;
+    in property <bool> profile-fixed;
+    in property <bool> auto-profile;
+    in property <string> network-name;
+    in property <[string]> methods;
+    in property <int> method;
+    in property <[string]> dnses;
+    in property <int> dns;
+    in property <[string]> isps;
+    in property <int> isp;
+    in property <string> isp-name;
+    in property <bool> general;
+    in property <bool> quic;
+    in property <bool> udp;
+    in-out property <bool> custom-dns-open;
+    in property <string> custom-dns;
+    in-out property <bool> manage-open;
+    callback set-general(bool);
+    callback set-quic(bool);
+    callback set-udp(bool);
+    callback set-custom-dns(string);
+    callback set-auto-profile(bool);
+    // Whether the name was taken.
+    callback create-profile(string);
+    callback rename-profile(string);
+    callback save-profile();
+    callback delete-profile();
+
+    // ---- sites ----
+    in property <string> sites-summary;
+    in property <string> sites-note;
+    in property <[SiteRow]> sites;
+    in property <int> sites-page;
+    in property <int> sites-pages: 1;
+    in property <int> sites-serial;
+    in property <int> sites-direction;
+    in property <bool> searching;
+    in-out property <bool> removing;
+    in-out property <bool> adding;
+    callback search(string);
+    callback go-sites(int);
+    // Title and address; whether it was added.
+    callback add-site(string, string) -> bool;
+    callback remove-site(int);
+    callback switch-site(int, bool);
+    callback open-site(int);
+
+    // ---- one site ----
+    in property <bool> detail;
+    in property <SiteRow> site;
+    in property <string> site-summary;
+    in property <[string]> candidates;
+    in property <int> candidate-count;
+    in property <bool> discovering;
+    in property <[AddressRow]> addresses;
+    // Lines of two on a full page; fewer while suggestions are shown above.
+    in property <int> address-rows: 7;
+    // The buttons for adding and deleting are shown.
+    in-out property <bool> address-edit;
+    // Catalogue addresses that were taken off, and addresses that are not from the catalogue.
+    in property <int> removed-count;
+    in property <int> added-count;
+    in property <int> addresses-page;
+    in property <int> addresses-pages: 1;
+    in property <int> addresses-serial;
+    in property <int> addresses-direction;
+    in-out property <string> editing;
+    callback back();
+    callback go-addresses(int);
+    callback add-address(string) -> bool;
+    callback edit-address(string, string) -> bool;
+    callback remove-address(string);
+    callback switch-address(string, bool);
+    callback restore-addresses();
+    callback discover();
+    callback approve(string);
+    callback approve-all();
+    callback dismiss(string);
+
+    // ---- test ----
+    in property <bool> testing;
+    in property <bool> reporting;
+    in property <string> test-subtitle;
+    in property <[StageCard]> stages;
+    in property <[TestRow]> test-rows;
+    in property <int> test-page;
+    in property <int> test-pages: 1;
+    in property <int> test-serial;
+    in property <int> test-direction;
+    in property <string> health;
+    in property <string> health-word;
+    in property <Tone> health-tone;
+    in property <string> test-note;
+    callback run-test();
+    callback copy-report();
+    callback go-test(int);
+
+    // ---- settings ----
+    in property <bool> autostart;
+    in property <bool> check-updates;
+    in property <string> update-detail;
+    // A newer version, empty when there is none to show.
+    in property <string> update;
+    in property <bool> update-strip;
+    callback set-autostart(bool);
+    callback set-dark(bool);
+    callback set-check-updates(bool);
+    callback open-update();
+    callback later();
+    callback open-logs();
+    callback full-report();
+
+    // ---- short messages ----
+    in-out property <string> toast;
+    in property <Tone> toast-tone;
+    in property <bool> toast-undo;
+    callback undo();
+
+    callback show-tab(int);
+    callback show-compact();
+}

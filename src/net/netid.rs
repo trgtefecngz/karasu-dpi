@@ -68,6 +68,62 @@ pub fn current(trusted_asn: Option<u32>) -> String {
 /// cache, which is normally true once any traffic has flowed).
 #[cfg(windows)]
 fn gateway_mac() -> Option<[u8; 6]> {
+    gateway().map(|(mac, _)| mac)
+}
+
+/// How this PC reaches the network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    WiFi,
+    Ethernet,
+    Mobile,
+    Other,
+}
+
+/// The network this PC is on, when it can be told apart from others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The hash of the gateway's MAC address. Never one of the fallback ids: those can stand
+    /// for many networks.
+    pub id: String,
+    pub kind: LinkKind,
+}
+
+/// Look at the current network. `None` without a gateway (a VPN, no network) and while its
+/// address is not known yet. Only local tables are read; the network's name is not, because
+/// Windows guards that as location data.
+#[cfg(windows)]
+pub fn current_link() -> Option<Link> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIfEntry2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_WWANPP, IF_TYPE_WWANPP2,
+        MIB_IF_ROW2,
+    };
+    let (mac, if_index) = gateway()?;
+    // SAFETY: all-zero is valid for this plain struct, the index names the row to fill, and the
+    // pointer is valid for the call.
+    let kind = unsafe {
+        let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+        row.InterfaceIndex = if_index;
+        if GetIfEntry2(&mut row) == 0 {
+            row.Type
+        } else {
+            0
+        }
+    };
+    Some(Link {
+        id: netid_from(Some(mac), None),
+        kind: match kind {
+            IF_TYPE_IEEE80211 => LinkKind::WiFi,
+            IF_TYPE_ETHERNET_CSMACD => LinkKind::Ethernet,
+            IF_TYPE_WWANPP | IF_TYPE_WWANPP2 => LinkKind::Mobile,
+            _ => LinkKind::Other,
+        },
+    })
+}
+
+/// The default gateway's MAC address and the interface it is on.
+#[cfg(windows)]
+fn gateway() -> Option<([u8; 6], u32)> {
     use std::ffi::c_void;
     use std::mem::zeroed;
     use std::ptr::{null, null_mut};
@@ -130,7 +186,7 @@ fn gateway_mac() -> Option<[u8; 6]> {
         // copies, not references into it.
         FreeMibTable(table as *const c_void);
     }
-    found
+    found.map(|mac| (mac, if_index))
 }
 
 #[cfg(not(windows))]
@@ -178,5 +234,8 @@ mod tests {
         assert!(a == "asn:9121" || a.len() == 16);
         println!("gateway mac resolved: {}", a.len() == 16);
         let _ = current(None);
+        let link = current_link();
+        println!("link: {:?}", link.as_ref().map(|l| l.kind));
+        assert!(link.is_none_or(|l| l.id.len() == 16));
     }
 }

@@ -13,7 +13,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::ptr::{null, null_mut};
+use std::ptr::{null, null_mut, NonNull};
 
 use anyhow::{bail, Context, Result};
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_ALREADY_EXISTS, HANDLE, LUID};
@@ -268,11 +268,17 @@ fn analyze(handle: HANDLE, forbidden: u32) -> Result<(OwnerKind, bool)> {
             }
             for i in 0..sz.AceCount {
                 let mut ace: *mut core::ffi::c_void = null_mut();
-                if GetAce(dacl, i, &mut ace) == 0 || ace.is_null() {
+                if GetAce(dacl, i, &mut ace) == 0 {
                     non_admin_write = true; // cannot read it: do not trust
                     continue;
                 }
-                let header = &*(ace as *const windows_sys::Win32::Security::ACE_HEADER);
+                let Some(ace) = NonNull::new(ace) else {
+                    non_admin_write = true;
+                    continue;
+                };
+                let header = ace
+                    .cast::<windows_sys::Win32::Security::ACE_HEADER>()
+                    .as_ref();
                 if header.AceType != 0 {
                     // The private instance directory accepts only ordinary allow/deny ACEs.
                     if forbidden == u32::MAX && header.AceType != 1 {
@@ -280,7 +286,11 @@ fn analyze(handle: HANDLE, forbidden: u32) -> Result<(OwnerKind, bool)> {
                     }
                     continue;
                 }
-                let a = &*(ace as *const ACCESS_ALLOWED_ACE);
+                if usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                    non_admin_write = true;
+                    continue;
+                }
+                let a = ace.cast::<ACCESS_ALLOWED_ACE>().as_ref();
                 if a.Mask & forbidden == 0 {
                     continue;
                 }

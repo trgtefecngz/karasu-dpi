@@ -1,0 +1,1027 @@
+// The four pages of the large panel.
+import { Avatar, Dot, Dropdown, Field, Glide, Hint, Icon, Icons, Kf, Label, Link, Look, MenuKind, Pager, Press, Scroll, Segmented, SignButton, Switch, Tag, TextButton, Tone } from "theme.slint";
+import { Action, AddressRow, App, Cell, SiteRow, StageCard, TestRow } from "app.slint";
+
+component Card inherits Rectangle {
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Kf.stroke;
+    background: Kf.card;
+}
+
+// A card with a coloured stripe on its left side.
+component Callout inherits Rectangle {
+    in property <color> tint: Kf.brand;
+    // The stripe is what the card leaves free on the left.
+    Rectangle {
+        x: 0px;
+        width: 20px;
+        height: 100%;
+        border-top-left-radius: 9px;
+        border-bottom-left-radius: 9px;
+        background: root.tint;
+    }
+    Rectangle {
+        x: 3px;
+        width: parent.width - 3px;
+        height: 100%;
+        border-top-right-radius: 9px;
+        border-bottom-right-radius: 9px;
+        border-width: 1px;
+        border-color: Kf.stroke;
+        background: Kf.card;
+    }
+    @children
+}
+
+component PageHead inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> detail;
+    height: 38px;
+    spacing: 6px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        Label { text: root.title; font-size: 15.5px; font-weight: 600; }
+        Hint { text: root.detail; }
+    }
+    @children
+}
+
+// "Label / detail                 control"
+component Setting inherits Card {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> dotted;
+    in property <Tone> tone;
+    height: 56px;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Label { text: root.title; font-weight: 500; }
+            HorizontalLayout {
+                spacing: 6px;
+                if root.dotted : VerticalLayout {
+                    alignment: center;
+                    Dot { tone: root.tone; }
+                }
+                Hint { text: root.detail; horizontal-stretch: 1; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            @children
+        }
+    }
+}
+
+component Line inherits Rectangle {
+    height: 1px;
+    background: Kf.stroke;
+}
+
+// ---- sites ----
+
+component SiteLine inherits Press {
+    in property <SiteRow> item;
+    height: 46px;
+    ring-radius: 0px;
+    label: item.title + ", " + item.addresses + " addresses, " + item.status;
+    clicked => { App.open-site(root.item.index); }
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        spacing: 6px;
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                Avatar { letter: root.item.letter; category: root.item.category; opacity: root.item.on ? 1 : 0.5; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Label { text: root.item.title; font-weight: 600; color: root.item.on ? Kf.text : Kf.text-2; }
+                if root.item.review > 0 : Hint { text: root.item.review + " to review"; color: Kf.brand; }
+            }
+        }
+        HorizontalLayout {
+            width: 56px;
+            spacing: 2px;
+            Hint { text: root.item.addresses; }
+            VerticalLayout { alignment: center; Icon { source: Icons.right; size: 12px; tint: Kf.text-3; } }
+            Rectangle { }
+        }
+        Hint {
+            width: 104px;
+            text: root.item.status;
+            font-weight: 600;
+            color: Kf.tone(root.item.tone);
+        }
+        VerticalLayout {
+            width: 44px;
+            alignment: center;
+            HorizontalLayout {
+                alignment: end;
+                if !App.removing : Switch {
+                    on: root.item.on;
+                    label: root.item.title;
+                    clicked => { App.switch-site(root.item.index, !root.item.on); }
+                }
+                if App.removing : SignButton {
+                    size: 24px;
+                    label: "Remove " + root.item.title;
+                    clicked => { App.remove-site(root.item.index); }
+                }
+            }
+        }
+    }
+    Line { y: parent.height - 1px; }
+}
+
+component SitesPage inherits VerticalLayout {
+    spacing: 10px;
+    function submit() {
+        if (App.add-site(name.text, host.text)) {
+            name.text = "";
+            host.text = "";
+            App.adding = false;
+        } else {
+            host.take-focus();
+        }
+    }
+    PageHead {
+        title: "My Sites";
+        detail: App.sites-summary;
+        VerticalLayout {
+            alignment: center;
+            SignButton {
+                add: true;
+                label: "Add a site";
+                clicked => {
+                    App.removing = false;
+                    App.adding = !App.adding;
+                    if (App.adding) { host.take-focus(); }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            SignButton {
+                active: App.removing;
+                label: App.removing ? "Finish removing" : "Remove sites";
+                clicked => {
+                    App.adding = false;
+                    App.removing = !App.removing;
+                }
+            }
+        }
+    }
+    // Always there, so the fields can take the focus as the form opens.
+    Card {
+        height: App.adding ? 92px : 0px;
+        visible: App.adding;
+        border-color: Kf.border(Kf.brand);
+        clip: true;
+        VerticalLayout {
+            padding: 9px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 7px;
+                host := Field {
+                    horizontal-stretch: 3;
+                    placeholder: "Address or brand (twitch.tv, Twitch)";
+                    accepted => { root.submit(); }
+                }
+                name := Field {
+                    horizontal-stretch: 2;
+                    placeholder: "Your title (optional)";
+                    accepted => { root.submit(); }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Rectangle { horizontal-stretch: 1; }
+                TextButton {
+                    enabled: App.adding;
+                    text: "Cancel";
+                    clicked => { App.adding = false; }
+                }
+                TextButton {
+                    enabled: App.adding;
+                    text: "Add site";
+                    look: Look.primary;
+                    clicked => { root.submit(); }
+                }
+            }
+        }
+    }
+    query := Field {
+        search: true;
+        placeholder: "Search brand, application or domain…";
+        edited => { App.search(self.text); }
+    }
+    Card {
+        height: 30px + 6 * 46px + 1px;
+        clip: true;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                height: 30px;
+                background: Kf.card-subtle;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    spacing: 6px;
+                    Hint { text: "Site"; font-weight: 600; color: Kf.text-3; horizontal-stretch: 1; }
+                    Hint { text: "Addrs"; font-weight: 600; color: Kf.text-3; width: 56px; }
+                    Hint { text: "Status"; font-weight: 600; color: Kf.text-3; width: 104px; }
+                    Hint {
+                        text: App.removing ? "Remove" : "Active";
+                        font-weight: 600;
+                        color: Kf.text-3;
+                        width: 44px;
+                        horizontal-alignment: right;
+                        overflow: clip;
+                    }
+                }
+                Line { y: parent.height - 1px; }
+            }
+            Glide {
+                height: 6 * 46px;
+                serial: App.sites-serial;
+                direction: App.sites-direction;
+                VerticalLayout {
+                    alignment: start;
+                    for row in App.sites : SiteLine { item: row; }
+                }
+                if App.sites.length == 0 : VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Hint {
+                        text: App.searching ? "No site on your list matches." : "The list is empty. Add a site with the green button.";
+                        horizontal-alignment: center;
+                    }
+                    if App.searching : HorizontalLayout {
+                        alignment: center;
+                        TextButton {
+                            text: "Add it as a new site";
+                            look: Look.brand;
+                            clicked => {
+                                if (App.add-site("", query.text)) {
+                                    query.text = "";
+                                    App.search("");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The form takes this place while it is open, so the page never has to scroll.
+    if !App.adding : Hint { text: App.sites-note; color: Kf.text-3; }
+    Rectangle { vertical-stretch: 1; }
+    if !App.adding && App.sites-pages > 1 : Pager {
+        page: App.sites-page;
+        pages: App.sites-pages;
+        go(p) => { App.go-sites(p); }
+    }
+}
+
+// One address. At rest only its name and a dot; the switch comes with the mouse or the keyboard.
+component AddressCell inherits Rectangle {
+    in property <AddressRow> item;
+    property <bool> renaming: App.editing == item.host;
+    property <bool> near: over.has-hover || toggle.hovered || toggle.focused;
+    height: 46px;
+    over := TouchArea { }
+    Rectangle {
+        x: 4px;
+        y: 3px;
+        width: parent.width - 8px;
+        height: parent.height - 6px;
+        border-radius: 7px;
+        background: root.near && !root.renaming ? Kf.card-hover : transparent;
+        animate background { duration: Kf.quick; }
+    }
+    if renaming : HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 6px;
+        edit := Field {
+            horizontal-stretch: 1;
+            height: 30px;
+            mono: true;
+            text: root.item.host;
+            init => { self.take-focus(); }
+            accepted => { App.edit-address(root.item.host, self.text); }
+        }
+        Press {
+            width: 30px;
+            rest: Kf.brand-bg;
+            hover: Kf.brand-bg-hover;
+            label: "Save";
+            clicked => { App.edit-address(root.item.host, edit.text); }
+            Icon { source: Icons.check; tint: #ffffff; }
+        }
+    }
+    HorizontalLayout {
+        visible: !root.renaming;
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 7px;
+                height: 7px;
+                border-radius: 3.5px;
+                border-width: root.item.on ? 0px : 1.5px;
+                border-color: Kf.text-3;
+                background: !root.item.on ? transparent : root.item.custom ? Kf.companion : Kf.brand;
+            }
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.item.host;
+            font-size: 12.5px;
+            font-family: Kf.mono;
+            color: root.item.on ? Kf.text : Kf.text-3;
+        }
+        if App.address-edit && root.item.editable : VerticalLayout {
+            alignment: center;
+            Press {
+                width: 24px;
+                height: 24px;
+                ring-radius: 6px;
+                rest: Kf.card-subtle;
+                border-width: 1px;
+                border-color: Kf.stroke;
+                label: "Rename " + root.item.host;
+                clicked => { App.editing = root.item.host; }
+                Icon { source: Icons.edit; size: 12px; }
+            }
+        }
+        if App.address-edit && root.item.removable : VerticalLayout {
+            alignment: center;
+            SignButton {
+                size: 24px;
+                soft: true;
+                label: "Delete " + root.item.host;
+                clicked => { App.remove-address(root.item.host); }
+            }
+        }
+        if App.address-edit && !root.item.removable : Hint { text: "Main"; color: Kf.text-3; }
+        VerticalLayout {
+            // Takes no room while the delete buttons are there.
+            width: App.address-edit || !root.near ? 0px : 40px;
+            alignment: center;
+            toggle := Switch {
+                visible: !App.address-edit;
+                opacity: root.near ? 1 : 0;
+                on: root.item.on;
+                label: root.item.host + ", " + root.item.kind;
+                clicked => { App.switch-address(root.item.host, !root.item.on); }
+                animate opacity { duration: Kf.quick; }
+            }
+        }
+    }
+}
+
+component SitePage inherits VerticalLayout {
+    spacing: 10px;
+    function submit() {
+        if (App.add-address(host.text)) { host.text = ""; }
+        host.take-focus();
+    }
+    HorizontalLayout {
+        height: 38px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            TextButton {
+                text: "Sites";
+                has-icon: true;
+                icon: Icons.left;
+                clicked => { App.back(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Avatar { letter: App.site.letter; category: App.site.category; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label { text: App.site.title; font-size: 14px; font-weight: 600; }
+            Hint { text: App.site-summary; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                on: App.site.on;
+                label: App.site.title;
+                clicked => { App.switch-site(App.site.index, !App.site.on); }
+            }
+        }
+    }
+    // One line in both modes, so nothing below moves.
+    Rectangle {
+        height: 32px;
+        HorizontalLayout {
+            visible: !App.address-edit;
+            spacing: 6px;
+            Hint { horizontal-stretch: 1; text: "Point at an address to switch it."; color: Kf.text-3; }
+            TextButton {
+                height: 32px;
+                text: "Edit";
+                label: "Add or delete addresses";
+                has-icon: true;
+                icon: Icons.edit;
+                enabled: !App.address-edit;
+                clicked => {
+                    App.address-edit = true;
+                    host.take-focus();
+                }
+            }
+            TextButton {
+                height: 32px;
+                text: App.discovering ? "Asking…" : "Discover";
+                look: Look.brand;
+                has-icon: true;
+                icon: Icons.radar;
+                enabled: !App.address-edit && !App.discovering && App.can-change;
+                clicked => { App.discover(); }
+            }
+        }
+        HorizontalLayout {
+            visible: App.address-edit;
+            spacing: 6px;
+            host := Field {
+                horizontal-stretch: 1;
+                placeholder: "Add a domain or subdomain…";
+                accepted => { root.submit(); }
+            }
+            SignButton {
+                add: true;
+                size: 32px;
+                enabled: App.address-edit;
+                label: "Add address";
+                clicked => { root.submit(); }
+            }
+            TextButton {
+                height: 32px;
+                text: "Done";
+                has-icon: true;
+                icon: Icons.check;
+                enabled: App.address-edit;
+                clicked => {
+                    App.editing = "";
+                    App.address-edit = false;
+                }
+            }
+        }
+    }
+    if App.candidate-count > 0 : Callout {
+        height: 36px + App.candidates.length * 32px + 4px;
+        VerticalLayout {
+            padding-left: 13px;
+            padding-right: 11px;
+            padding-top: 4px;
+            HorizontalLayout {
+                height: 32px;
+                Label {
+                    text: "Discovered for review (" + App.candidate-count + ")";
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    horizontal-stretch: 1;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Link { text: "Approve all"; clicked => { App.approve-all(); } }
+                }
+            }
+            for c in App.candidates : Rectangle {
+                height: 32px;
+                Line { y: 0px; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Label { text: c; font-size: 12.5px; font-family: Kf.mono; horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        SignButton { add: true; size: 24px; label: "Approve " + c; clicked => { App.approve(c); } }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        SignButton { size: 24px; label: "Dismiss " + c; clicked => { App.dismiss(c); } }
+                    }
+                }
+            }
+        }
+    }
+    Card {
+        height: App.address-rows * 46px;
+        clip: true;
+        Glide {
+            serial: App.addresses-serial;
+            direction: App.addresses-direction;
+            grid := Rectangle {
+                for row[i] in App.addresses : AddressCell {
+                    x: mod(i, 2) * grid.width / 2;
+                    y: floor(i / 2) * 46px;
+                    width: grid.width / 2;
+                    item: row;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        height: 20px;
+        Hint {
+            horizontal-stretch: 1;
+            text: App.address-edit && App.removed-count > 0 ? "Deleted catalogue addresses can come back."
+                : App.added-count > 0 && !App.address-edit ? "Orange dots are addresses you added or approved." : App.sites-note;
+            color: Kf.text-3;
+        }
+        if App.address-edit && App.removed-count > 0 : Link {
+            height: 20px;
+            text: "Restore " + App.removed-count;
+            clicked => { App.restore-addresses(); }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+    if App.addresses-pages > 1 : Pager {
+        page: App.addresses-page;
+        pages: App.addresses-pages;
+        go(p) => { App.go-addresses(p); }
+    }
+}
+
+// ---- network ----
+
+component NetworkPage inherits VerticalLayout {
+    spacing: 8px;
+    PageHead {
+        title: "Network";
+        detail: "Profiles, DPI method, Secure DNS and QUIC";
+    }
+    Card {
+        height: 56px + (App.manage-open ? 152px : 0px);
+        VerticalLayout {
+            alignment: start;
+            HorizontalLayout {
+                height: 56px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Label { text: "Network profile"; font-weight: 500; }
+                        Link {
+                            height: 22px;
+                            text: App.manage-open ? "Done" : "Manage";
+                            clicked => { App.manage-open = !App.manage-open; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Hint { text: App.profile-detail; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Dropdown {
+                        kind: MenuKind.profile;
+                        owner: 4;
+                        items: App.profiles;
+                        selected: App.profile;
+                        text: App.profile-name;
+                        label: "Network profile";
+                        enabled: App.can-change;
+                    }
+                }
+            }
+            if App.manage-open : Rectangle {
+                height: 144px;
+                Rectangle {
+                    x: 10px;
+                    width: parent.width - 20px;
+                    height: parent.height;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Kf.stroke;
+                    background: Kf.card-subtle;
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 9px;
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 6px;
+                            name := Field {
+                                horizontal-stretch: 1;
+                                placeholder: "New or changed name…";
+                                accepted => { App.create-profile(self.text); self.text = ""; }
+                            }
+                            SignButton {
+                                add: true;
+                                size: 32px;
+                                label: "Create a profile with the current settings";
+                                clicked => { App.create-profile(name.text); name.text = ""; }
+                            }
+                            TextButton {
+                                height: 32px;
+                                text: "Rename";
+                                enabled: !App.profile-fixed;
+                                clicked => { App.rename-profile(name.text); name.text = ""; }
+                            }
+                            TextButton {
+                                height: 32px;
+                                text: "Save";
+                                look: Look.primary;
+                                enabled: App.profile-changed;
+                                clicked => { App.save-profile(); }
+                            }
+                            SignButton {
+                                size: 32px;
+                                enabled: !App.profile-fixed;
+                                label: "Delete this profile";
+                                clicked => { App.delete-profile(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            Hint {
+                                horizontal-stretch: 1;
+                                text: App.network-name == "" ? "Follow the network" : "Follow the network (" + App.network-name + ")";
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Switch {
+                                    on: App.auto-profile;
+                                    label: "Follow the network";
+                                    clicked => { App.set-auto-profile(!App.auto-profile); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            Hint { horizontal-stretch: 1; text: "Internet provider"; }
+                            Dropdown {
+                                kind: MenuKind.isp;
+                                owner: 5;
+                                items: App.isps;
+                                selected: App.isp;
+                                text: App.isp-name;
+                                label: "Internet provider";
+                                enabled: App.can-change;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Setting {
+        title: "Bypass mode";
+        detail: App.general ? "Every site. Some VPNs stop working." : "Only the sites under My Sites";
+        Segmented {
+            options: ["Targeted", "General"];
+            selected: App.general ? 1 : 0;
+            enabled: App.can-change;
+            picked(i) => { App.set-general(i == 1); }
+        }
+    }
+    Setting {
+        title: "DPI method";
+        detail: App.method-note;
+        HorizontalLayout {
+            spacing: 4px;
+            if App.can-retry : VerticalLayout {
+                alignment: center;
+                Link { text: "Try again"; clicked => { App.act(Action.retry); } }
+            }
+            Dropdown {
+                kind: MenuKind.method;
+                owner: 6;
+                items: App.methods;
+                selected: App.method;
+                text: App.method-value;
+                label: "DPI method";
+                enabled: App.can-change;
+            }
+        }
+    }
+    Card {
+        property <bool> custom: App.custom-dns-open;
+        height: custom ? 98px : 56px;
+        VerticalLayout {
+            alignment: start;
+            Setting {
+                border-width: 0px;
+                background: transparent;
+                title: "Secure DNS";
+                detail: App.dns-detail;
+                dotted: true;
+                tone: App.dns-tone;
+                Dropdown {
+                    kind: MenuKind.dns;
+                    owner: 7;
+                    items: App.dnses;
+                    selected: App.dns;
+                    text: App.dns-value;
+                    label: "Secure DNS";
+                    enabled: App.can-change;
+                }
+            }
+            if App.custom-dns-open : HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 6px;
+                url := Field {
+                    horizontal-stretch: 1;
+                    text: App.custom-dns;
+                    placeholder: "https://dns.example/dns-query";
+                    accepted => { App.set-custom-dns(self.text); }
+                }
+                TextButton {
+                    height: 32px;
+                    text: "Use";
+                    look: Look.primary;
+                    enabled: App.can-change;
+                    clicked => { App.set-custom-dns(url.text); }
+                }
+            }
+        }
+    }
+    Setting {
+        title: "Block QUIC (TCP fallback)";
+        detail: "Keeps browsers on TCP, where the methods work";
+        Switch {
+            on: App.quic;
+            label: "Block QUIC";
+            enabled: App.can-change;
+            clicked => { App.set-quic(!App.quic); }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+// ---- test ----
+
+component TestCell inherits Text {
+    in property <Cell> cell;
+    width: 86px;
+    text: cell.text;
+    font-size: 12px;
+    font-weight: 600;
+    color: Kf.tone(cell.tone);
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+component TestPage inherits VerticalLayout {
+    spacing: 8px;
+    PageHead {
+        title: "Connection Test";
+        detail: App.test-subtitle;
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        height: 74px;
+        for s in App.stages : Card {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            border-radius: 9px;
+            border-width: s.running || s.best ? 1.5px : 1px;
+            border-color: s.running ? Kf.border(Kf.brand) : s.best ? Kf.border(Kf.ok) : Kf.stroke;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 2px;
+                alignment: center;
+                Hint { text: s.name; font-weight: 600; }
+                Label { text: s.metric; font-size: 15px; font-weight: 700; color: s.best ? Kf.ok : Kf.text; }
+                Hint { text: s.detail; color: Kf.text-3; }
+            }
+        }
+    }
+    Card {
+        border-radius: 9px;
+        height: 29px + 4 * 32px;
+        clip: true;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                height: 29px;
+                background: Kf.card-subtle;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 8px;
+                    Hint { text: "Site"; font-weight: 600; color: Kf.text-3; horizontal-stretch: 1; }
+                    for t in ["Pass-thru", "DNS only", "DNS + DPI"] : Hint {
+                        text: t;
+                        width: 86px;
+                        font-weight: 600;
+                        color: Kf.text-3;
+                        horizontal-alignment: center;
+                    }
+                }
+                Line { y: parent.height - 1px; }
+            }
+            Glide {
+                height: 4 * 32px;
+                serial: App.test-serial;
+                direction: App.test-direction;
+                VerticalLayout {
+                    alignment: start;
+                    for row in App.test-rows : Rectangle {
+                        height: 32px;
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 8px;
+                            Label { text: row.site; font-size: 12.5px; font-weight: 600; horizontal-stretch: 1; }
+                            for c in row.cells : TestCell { cell: c; }
+                        }
+                        Line { y: parent.height - 1px; }
+                    }
+                }
+                if App.test-rows.length == 0 : Hint {
+                    text: "Run the test to see every site here.";
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+    Callout {
+        tint: Kf.tone(App.health-tone);
+        height: 46px;
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            spacing: 9px;
+            VerticalLayout { alignment: center; Dot { tone: App.health-tone; } }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Label { text: "Engine & Driver Health"; font-size: 12.5px; font-weight: 600; }
+                Hint { text: App.health; }
+            }
+            Hint { text: App.health-word; font-weight: 600; color: Kf.tone(App.health-tone); }
+        }
+    }
+    Hint { text: App.test-note; color: Kf.text-3; wrap: word-wrap; vertical-alignment: top; }
+    Rectangle { vertical-stretch: 1; }
+    if App.test-pages > 1 : Pager {
+        page: App.test-page;
+        pages: App.test-pages;
+        go(p) => { App.go-test(p); }
+    }
+    // The one thing to do here, and under it what can be done with the result.
+    TextButton {
+        height: 38px;
+        ring-radius: 8px;
+        text-size: 13px;
+        text: App.testing ? "Cancel test" : "Run test";
+        has-icon: true;
+        icon: App.testing ? Icons.stop : Icons.play;
+        look: App.testing ? Look.danger : Look.primary;
+        enabled: App.testing || App.can-change;
+        clicked => {
+            if (App.testing) { App.act(Action.cancel); } else { App.run-test(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        TextButton {
+            width: (root.width - 16px) / 3;
+            text: "Copy summary";
+            has-icon: true;
+            icon: Icons.copy;
+            label: "Copy a short summary without the names of your own sites";
+            enabled: !App.testing && !App.reporting;
+            clicked => { App.copy-report(); }
+        }
+        TextButton {
+            width: (root.width - 16px) / 3;
+            text: App.reporting ? "Cancel report" : "Full diagnostics";
+            has-icon: true;
+            icon: App.reporting ? Icons.stop : Icons.diagnostics;
+            label: App.reporting ? "Cancel the report" : "Write the full diagnostics report to a file";
+            look: App.reporting ? Look.danger : Look.plain;
+            enabled: App.reporting || App.can-change;
+            clicked => {
+                if (App.reporting) { App.act(Action.cancel); } else { App.full-report(); }
+            }
+        }
+        TextButton {
+            width: (root.width - 16px) / 3;
+            text: "Open logs";
+            label: "Open the logs folder";
+            has-icon: true;
+            icon: Icons.folder;
+            clicked => { App.open-logs(); }
+        }
+    }
+}
+
+// ---- settings ----
+
+component SettingsPage inherits VerticalLayout {
+    spacing: 8px;
+    PageHead {
+        title: "Settings";
+        detail: "Startup, appearance and updates";
+    }
+    Setting {
+        title: "Start with Windows";
+        detail: "In the tray at sign-in, connected by itself";
+        Switch {
+            on: App.autostart;
+            label: "Start with Windows";
+            clicked => { App.set-autostart(!App.autostart); }
+        }
+    }
+    Setting {
+        title: "Theme";
+        detail: "Obsidian dark or Paper light";
+        Segmented {
+            options: ["Obsidian", "Paper"];
+            selected: Kf.dark ? 0 : 1;
+            picked(i) => { App.set-dark(i == 0); }
+        }
+    }
+    Setting {
+        title: "Auto-check updates";
+        detail: App.update-detail;
+        HorizontalLayout {
+            spacing: 6px;
+            if App.update != "" : VerticalLayout {
+                alignment: center;
+                Link { text: "Open page"; clicked => { App.open-update(); } }
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    on: App.check-updates;
+                    label: "Auto-check updates";
+                    clicked => { App.set-check-updates(!App.check-updates); }
+                }
+            }
+        }
+    }
+    Setting {
+        title: "Discord UDP (Experimental)";
+        detail: "Extra voice-channel packet handling";
+        Switch {
+            on: App.udp;
+            label: "Discord UDP";
+            enabled: App.can-change;
+            clicked => { App.set-udp(!App.udp); }
+        }
+    }
+    if App.udp : Callout {
+        tint: Kf.warn;
+        height: 52px;
+        Text {
+            x: 14px;
+            width: parent.width - 26px;
+            height: 100%;
+            text: "Affects Discord voice packets only. There is no proof yet that it helps; switch it off if voice gets worse.";
+            font-size: 12px;
+            color: Kf.text-2;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+export component Advanced inherits Glide {
+    serial: App.pane-serial;
+    direction: App.pane-direction;
+    Scroll {
+        content: pages.preferred-height;
+        steps: App.scroll-steps;
+        pages := VerticalLayout {
+            width: parent.width;
+            height: max(parent.height, self.preferred-height);
+            padding: 14px;
+            padding-top: 11px;
+            padding-bottom: 11px;
+            if App.tab == 0 && !App.detail : SitesPage { }
+            if App.tab == 0 && App.detail : SitePage { }
+            if App.tab == 1 : NetworkPage { }
+            if App.tab == 2 : TestPage { }
+            if App.tab == 3 : SettingsPage { }
+        }
+    }
+}

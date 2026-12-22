@@ -1,0 +1,773 @@
+// Colours, icons and the small controls every page uses.
+
+export enum Tone { off, busy, good, warning, error }
+
+// On its own: it cannot be read from Rust.
+export global Ease {
+    out property <easing> spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+export global Kf {
+    in-out property <bool> dark: true;
+    // Windows' "animation effects" switch.
+    in-out property <bool> motion: true;
+    // A text field has the focus, so the arrow keys belong to it.
+    in-out property <bool> typing;
+
+    out property <color> mica: dark ? #16171a : #edf0f5;
+    out property <color> canvas: dark ? #212227 : #ffffff;
+    out property <color> card: dark ? #28292f : #f6f7fa;
+    out property <color> card-hover: dark ? #30323a : #eceff5;
+    out property <color> card-subtle: dark ? #1c1d21 : #f1f3f8;
+    out property <color> modal: dark ? #24252b : #ffffff;
+    out property <color> stroke: dark ? #ffffff14 : #0f172a17;
+    out property <color> stroke-strong: dark ? #ffffff29 : #0f172a2e;
+    out property <color> ring: dark ? #ffffff24 : #0f172a29;
+    out property <color> text: dark ? #f2f3f5 : #14171f;
+    // One step stronger than the prototype: this renderer has no ClearType.
+    out property <color> text-2: dark ? #b4b8c3 : #474e5c;
+    out property <color> text-3: dark ? #8f94a1 : #656d7d;
+    out property <color> brand: dark ? #22d3ee : #0e7490;
+    out property <color> brand-bg: dark ? #0c7c94 : #0e7490;
+    out property <color> brand-bg-hover: dark ? #0e90ac : #155e75;
+    out property <color> companion: dark ? #fb923c : #ea580c;
+    out property <color> ok: dark ? #4ade80 : #15803d;
+    out property <color> ok-btn: dark ? #16a34a : #15803d;
+    out property <color> ok-btn-hover: dark ? #15803d : #166534;
+    out property <color> warn: dark ? #f7a93b : #b45309;
+    out property <color> danger: dark ? #fb7185 : #be123c;
+    out property <color> danger-btn: dark ? #e11d48 : #be123c;
+    out property <color> danger-btn-hover: dark ? #be123c : #9f1239;
+    out property <color> track: dark ? #353842 : #cbd2df;
+
+    out property <duration> quick: motion ? 140ms : 0ms;
+    out property <duration> slide: motion ? 250ms : 0ms;
+    out property <string> mono: "Cascadia Mono";
+
+    pure public function soft(c: color) -> color { c.with-alpha(dark ? 0.13 : 0.10) }
+    pure public function border(c: color) -> color { c.with-alpha(dark ? 0.36 : 0.32) }
+    pure public function tone(t: Tone) -> color {
+        t == Tone.good ? ok : t == Tone.busy ? brand : t == Tone.warning ? warn : t == Tone.error ? danger : text-3
+    }
+    // Colours that tell one site from another, never a state.
+    pure public function category(i: int) -> color {
+        i == 0 ? (dark ? #f87171 : #dc2626) : i == 1 ? (dark ? #fb923c : #ea580c)
+            : i == 2 ? (dark ? #fbbf24 : #b45309) : i == 3 ? (dark ? #a3e635 : #4d7c0f)
+            : i == 4 ? (dark ? #4ade80 : #15803d) : i == 5 ? (dark ? #2dd4bf : #0f766e)
+            : i == 6 ? (dark ? #22d3ee : #0e7490) : i == 7 ? (dark ? #60a5fa : #2563eb)
+            : i == 8 ? (dark ? #818cf8 : #4f46e5) : i == 9 ? (dark ? #a78bfa : #7c3aed)
+            : i == 10 ? (dark ? #e879f9 : #c026d3) : (dark ? #fb7185 : #e11d48)
+    }
+    // The shield in the colour of the state; `ink` is the background it stands on.
+    pure public function logo(t: Tone, on-dark: bool) -> image {
+        t == Tone.off ? (on-dark ? @image-url("logo-idle-dark.svg") : @image-url("logo-idle-light.svg"))
+            : t == Tone.warning ? (on-dark ? @image-url("logo-warn-dark.svg") : @image-url("logo-warn-light.svg"))
+            : t == Tone.error ? (on-dark ? @image-url("logo-danger-dark.svg") : @image-url("logo-danger-light.svg"))
+            : (on-dark ? @image-url("logo-brand-dark.svg") : @image-url("logo-brand-light.svg"))
+    }
+}
+
+export global Icons {
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> minus: @image-url("icons/minus.svg");
+    out property <image> edit: @image-url("icons/edit.svg");
+    out property <image> search: @image-url("icons/search.svg");
+    out property <image> radar: @image-url("icons/radar.svg");
+    out property <image> globe: @image-url("icons/globe.svg");
+    out property <image> network: @image-url("icons/network.svg");
+    out property <image> activity: @image-url("icons/activity.svg");
+    out property <image> settings: @image-url("icons/settings.svg");
+    out property <image> power: @image-url("icons/power.svg");
+    out property <image> shield: @image-url("icons/shield.svg");
+    out property <image> down: @image-url("icons/chev-down.svg");
+    out property <image> right: @image-url("icons/chev-right.svg");
+    out property <image> left: @image-url("icons/chev-left.svg");
+    out property <image> folder: @image-url("icons/folder.svg");
+    out property <image> check: @image-url("icons/check.svg");
+    out property <image> play: @image-url("icons/play.svg");
+    out property <image> stop: @image-url("icons/stop.svg");
+    out property <image> copy: @image-url("icons/copy.svg");
+    out property <image> diagnostics: @image-url("icons/diagnostics.svg");
+    out property <image> window: @image-url("icons/window.svg");
+}
+
+export component Icon inherits Image {
+    in property <length> size: 14px;
+    in property <color> tint: Kf.text-2;
+    width: size;
+    height: size;
+    colorize: tint;
+}
+
+// The base text: 12px is the smallest size anywhere.
+export component Label inherits Text {
+    font-size: 13px;
+    color: Kf.text;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+export component Hint inherits Label {
+    font-size: 12px;
+    color: Kf.text-2;
+}
+
+export component Dot inherits Rectangle {
+    in property <Tone> tone;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: Kf.tone(tone);
+}
+
+// Click, hover, keyboard focus and Enter/Space for every control.
+export component Press inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <color> rest: transparent;
+    in property <color> hover: Kf.card-hover;
+    in property <length> ring-radius: 7px;
+    in property <string> label;
+    out property <bool> hovered: touch.has-hover;
+    out property <bool> pressed: touch.pressed;
+    out property <bool> focused: keys.has-focus;
+    callback clicked();
+    public function take-focus() { keys.focus(); }
+
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    border-radius: ring-radius;
+    background: enabled && touch.has-hover ? hover : rest;
+    animate background { duration: Kf.quick; }
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+    @children
+    if keys.has-focus : Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.ring-radius;
+        border-width: 2px;
+        border-color: Kf.brand;
+    }
+}
+
+export enum Look { plain, primary, brand, danger }
+
+export component TextButton inherits Press {
+    in property <string> text;
+    in property <Look> look;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <length> text-size: 12px;
+    label: text;
+    height: 30px;
+    min-width: line.preferred-width;
+    opacity: self.enabled ? 1 : 0.5;
+    rest: look == Look.primary ? Kf.brand-bg : look == Look.brand ? Kf.soft(Kf.brand)
+        : look == Look.danger ? Kf.soft(Kf.danger) : Kf.card;
+    hover: look == Look.primary ? Kf.brand-bg-hover : look == Look.brand ? Kf.border(Kf.brand)
+        : look == Look.danger ? Kf.border(Kf.danger) : Kf.card-hover;
+    border-width: look == Look.primary ? 0px : 1px;
+    border-color: look == Look.brand ? Kf.border(Kf.brand) : look == Look.danger ? Kf.border(Kf.danger) : Kf.stroke-strong;
+    line := HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+        if root.has-icon : VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; tint: ink.color; }
+        }
+        ink := Text {
+            text: root.text;
+            font-size: root.text-size;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.look == Look.primary ? #ffffff : root.look == Look.brand ? Kf.brand
+                : root.look == Look.danger ? Kf.danger : Kf.text;
+        }
+    }
+}
+
+// Plain coloured text that can be clicked.
+export component Link inherits Press {
+    in property <string> text;
+    in property <color> tint: Kf.brand;
+    in property <length> text-size: 12px;
+    label: text;
+    hover: Kf.soft(Kf.brand);
+    height: 26px;
+    width: words.preferred-width + 12px;
+    words := Text {
+        x: 6px;
+        height: 100%;
+        text: root.text;
+        font-size: root.text-size;
+        font-weight: 600;
+        color: root.enabled ? root.tint : Kf.text-3;
+        vertical-alignment: center;
+    }
+}
+
+// The green plus and the red minus.
+export component SignButton inherits Press {
+    in property <bool> add;
+    in property <length> size: 28px;
+    // Remove mode is on.
+    in property <bool> active;
+    // Quiet until the mouse is there, for many of them side by side.
+    in property <bool> soft;
+    width: size;
+    height: size;
+    opacity: self.enabled ? 1 : 0.4;
+    rest: soft ? Kf.soft(Kf.danger) : add ? Kf.ok-btn : Kf.danger-btn;
+    hover: add ? Kf.ok-btn-hover : Kf.danger-btn-hover;
+    if active : Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 9px;
+        border-width: 1.5px;
+        border-color: Kf.danger;
+    }
+    Icon {
+        source: root.add ? Icons.plus : Icons.minus;
+        tint: root.soft && !root.hovered ? Kf.danger : #ffffff;
+        size: root.size > 25px ? 14px : 12px;
+    }
+}
+
+export component Switch inherits Rectangle {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <string> label;
+    out property <bool> hovered: press.hovered;
+    out property <bool> focused: press.focused;
+    callback clicked();
+    width: 40px;
+    height: 21px;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { press.clicked(); }
+    opacity: self.enabled ? 1 : 0.5;
+    press := Press {
+        accessible-role: none;
+        enabled: root.enabled;
+        ring-radius: 10.5px;
+        rest: root.on ? Kf.brand-bg : Kf.track;
+        hover: root.on ? Kf.brand-bg-hover : Kf.track;
+        border-width: root.on ? 0px : 1px;
+        border-color: Kf.stroke-strong;
+        clicked => { root.clicked(); }
+        Rectangle {
+            // Stretched while it is held.
+            width: press.pressed ? 17px : 13px;
+            height: 13px;
+            y: 4px;
+            x: root.on ? parent.width - self.width - 4px : 4px;
+            border-radius: 6.5px;
+            background: #ffffff;
+            animate x, width { duration: Kf.motion ? 240ms : 0ms; easing: Ease.spring; }
+        }
+    }
+}
+
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in property <int> selected;
+    in property <bool> enabled: true;
+    callback picked(int);
+    height: 32px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Kf.stroke;
+    background: Kf.card-subtle;
+    opacity: self.enabled ? 1 : 0.5;
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for option[i] in root.options : Press {
+            enabled: root.enabled;
+            ring-radius: 6px;
+            label: option;
+            accessible-role: radio-button;
+            accessible-checked: i == root.selected;
+            rest: i == root.selected ? Kf.soft(Kf.brand) : transparent;
+            hover: i == root.selected ? Kf.soft(Kf.brand) : Kf.card-hover;
+            clicked => { if (i != root.selected) { root.picked(i); } }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Text {
+                    text: option;
+                    font-size: 12px;
+                    font-weight: i == root.selected ? 600 : 500;
+                    color: i == root.selected ? Kf.brand : Kf.text-2;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <bool> search;
+    in property <bool> mono;
+    callback accepted();
+    callback edited();
+    public function take-focus() { input.focus(); }
+    height: 32px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Kf.stroke;
+    background: input.has-focus ? Kf.card-subtle : Kf.card;
+    clip: true;
+    TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+    if search : Icon {
+        x: 10px;
+        size: 13px;
+        source: Icons.search;
+        tint: Kf.text-3;
+    }
+    Rectangle {
+        x: root.search ? 32px : 10px;
+        width: parent.width - self.x - 10px;
+        height: 100%;
+        clip: true;
+        input := TextInput {
+            // Keeps the end in view while a long address is typed.
+            x: min(0px, max(parent.width - self.width, parent.width - self.cursor-x - 8px));
+            property <length> cursor-x: self.preferred-width;
+            width: max(parent.width, self.preferred-width + 4px);
+            height: 100%;
+            single-line: true;
+            font-size: 12.5px;
+            font-family: root.mono ? Kf.mono : "";
+            color: Kf.text;
+            selection-background-color: Kf.brand-bg;
+            selection-foreground-color: #ffffff;
+            vertical-alignment: center;
+            accessible-label: root.placeholder;
+            accepted => { root.accepted(); }
+            edited => { root.edited(); }
+            changed has-focus => { Kf.typing = self.has-focus; }
+        }
+        if input.text == "" : Text {
+            x: 0px;
+            width: 100%;
+            height: 100%;
+            text: root.placeholder;
+            font-size: 12.5px;
+            color: Kf.text-3;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    Rectangle {
+        y: parent.height - self.height;
+        height: input.has-focus ? 2px : 1px;
+        background: input.has-focus ? Kf.brand : Kf.stroke-strong;
+    }
+}
+
+export component Tag inherits Rectangle {
+    in property <string> text;
+    in property <color> tint: Kf.text-2;
+    in property <bool> tinted;
+    height: 20px;
+    width: words.preferred-width + 14px;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: tinted ? Kf.border(tint) : Kf.stroke;
+    background: tinted ? Kf.soft(tint) : Kf.card-subtle;
+    words := Text {
+        text: root.text;
+        font-size: 12px;
+        font-weight: 600;
+        color: root.tint;
+        vertical-alignment: center;
+    }
+}
+
+export component Avatar inherits Rectangle {
+    in property <string> letter;
+    in property <int> category;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Kf.category(category).with-alpha(0.34);
+    background: Kf.category(category).with-alpha(0.13);
+    Text {
+        text: root.letter;
+        font-size: 12px;
+        font-weight: 700;
+        color: Kf.category(root.category);
+    }
+}
+
+// "‹ •▬• 1 / 3 ›"
+export component Pager inherits Rectangle {
+    in property <int> page;
+    in property <int> pages: 1;
+    callback go(int);
+    height: 30px;
+    pill := Rectangle {
+        width: inside.preferred-width;
+        height: 30px;
+        border-radius: 15px;
+        border-width: 1px;
+        border-color: Kf.stroke;
+        background: Kf.card-subtle;
+        inside := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            padding-top: 4px;
+            padding-bottom: 4px;
+            spacing: 6px;
+            Press {
+                width: 22px;
+                ring-radius: 11px;
+                enabled: root.page > 0;
+                opacity: self.enabled ? 1 : 0.35;
+                label: "Previous page";
+                clicked => { root.go(root.page - 1); }
+                Icon { source: Icons.left; size: 13px; }
+            }
+            // Dots only while they fit.
+            if root.pages <= 9 : HorizontalLayout {
+                spacing: 5px;
+                for i in root.pages : VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: i == root.page ? 18px : 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: i == root.page ? Kf.brand : Kf.stroke-strong;
+                        animate width { duration: Kf.motion ? 220ms : 0ms; easing: Ease.spring; }
+                        TouchArea {
+                            height: 18px;
+                            y: -6px;
+                            clicked => { if (i != root.page) { root.go(i); } }
+                        }
+                    }
+                }
+            }
+            Text {
+                text: (root.page + 1) + " / " + root.pages;
+                font-size: 12px;
+                font-weight: 600;
+                color: Kf.text-3;
+                vertical-alignment: center;
+            }
+            Press {
+                width: 22px;
+                ring-radius: 11px;
+                enabled: root.page < root.pages - 1;
+                opacity: self.enabled ? 1 : 0.35;
+                label: "Next page";
+                clicked => { root.go(root.page + 1); }
+                Icon { source: Icons.right; size: 13px; }
+            }
+        }
+    }
+}
+
+// What is inside glides in from the side of `direction` whenever `serial` changes.
+export component Glide inherits Rectangle {
+    in property <int> serial;
+    in property <int> direction;
+    in property <length> distance: 30px;
+    property <bool> away;
+    clip: true;
+    changed serial => {
+        if (Kf.motion && root.direction != 0) { root.away = true; }
+    }
+    Timer {
+        interval: 16ms;
+        running: root.away;
+        triggered => { root.away = false; }
+    }
+    Rectangle {
+        x: root.away ? root.direction * root.distance : 0px;
+        width: 100%;
+        height: 100%;
+        opacity: root.away ? 0 : 1;
+        animate x, opacity { duration: root.away ? 0ms : 250ms; easing: Ease.spring; }
+        @children
+    }
+}
+
+// The one list of options that can be open, drawn over everything by the window.
+export enum MenuKind { none, dns, method, profile, isp }
+export global Menu {
+    in-out property <MenuKind> kind;
+    in-out property <[string]> items;
+    in-out property <int> selected;
+    in-out property <string> footer;
+    // The control it belongs to, in the window.
+    in-out property <length> x;
+    in-out property <length> top;
+    in-out property <length> bottom;
+    in-out property <length> width;
+    // Counts up when it closes, for the control that gets the focus back.
+    in-out property <int> closed;
+    in-out property <int> owner;
+    // It was closed with a key; only then does the focus go back to the control and show there.
+    in-out property <bool> by-key;
+    callback picked(MenuKind, int);
+    callback more();
+    public function open(kind: MenuKind, owner: int, items: [string], selected: int, footer: string, x: length, top: length, bottom: length, width: length) {
+        self.owner = owner;
+        self.items = items;
+        self.selected = selected;
+        self.footer = footer;
+        self.x = x;
+        self.top = top;
+        self.bottom = bottom;
+        self.width = width;
+        self.kind = kind;
+    }
+    public function close() {
+        if (self.kind != MenuKind.none) {
+            self.kind = MenuKind.none;
+            self.closed += 1;
+        }
+    }
+}
+
+export component Dropdown inherits Press {
+    in property <MenuKind> kind;
+    in property <int> owner;
+    in property <[string]> items;
+    in property <int> selected;
+    in property <string> text;
+    width: 178px;
+    height: 32px;
+    rest: Kf.card;
+    border-width: 1px;
+    border-color: Menu.kind != MenuKind.none && Menu.owner == owner ? Kf.brand : Kf.stroke-strong;
+    opacity: self.enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-value: text;
+    clicked => {
+        Menu.open(root.kind, root.owner, root.items, root.selected, "", root.absolute-position.x,
+            root.absolute-position.y, root.absolute-position.y + root.height, root.width);
+    }
+    property <int> closed: Menu.closed;
+    changed closed => { if (Menu.owner == root.owner && Menu.by-key) { root.take-focus(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 9px;
+        spacing: 6px;
+        Label {
+            horizontal-stretch: 1;
+            text: root.text;
+            font-size: 12.5px;
+            font-weight: 500;
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon { source: Icons.down; size: 13px; }
+        }
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    in property <bool> current;
+    in property <bool> link;
+    callback clicked();
+    callback entered();
+    border-radius: 7px;
+    background: selected ? Kf.soft(Kf.brand) : current ? Kf.card-hover : transparent;
+    border-width: selected && current ? 1px : 0px;
+    border-color: Kf.border(Kf.brand);
+    accessible-role: list-item;
+    accessible-label: text;
+    accessible-item-selected: selected;
+    accessible-action-default => { root.clicked(); }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => { if (self.has-hover) { root.entered(); } }
+    }
+    if selected : Rectangle {
+        x: 3px;
+        width: 3px;
+        height: parent.height - 10px;
+        border-radius: 1.5px;
+        background: Kf.brand;
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 9px;
+        Label {
+            horizontal-stretch: 1;
+            text: root.text;
+            font-size: 12.5px;
+            font-weight: root.selected || root.link ? 600 : 400;
+            color: root.selected || root.link ? Kf.brand : Kf.text;
+        }
+        if root.selected : VerticalLayout {
+            alignment: center;
+            Icon { source: Icons.check; size: 12px; tint: Kf.brand; }
+        }
+    }
+}
+
+export component MenuLayer inherits Rectangle {
+    // Above the window's own keys while it is open.
+    property <length> row-height: 29px;
+    property <length> tall: min(Menu.items.length * row-height + 10px + (Menu.footer != "" ? row-height + 5px : 0px), root.height - 16px);
+    property <int> at: Menu.selected;
+    property <int> last: Menu.items.length - (Menu.footer != "" ? 0 : 1);
+    init => { keys.focus(); }
+    function choose(i: int) {
+        if (i == Menu.items.length) {
+            Menu.close();
+            Menu.more();
+        } else if (i >= 0) {
+            Menu.close();
+            Menu.picked(root.picked-kind, i);
+        }
+    }
+    property <MenuKind> picked-kind;
+    keys := FocusScope {
+        key-pressed(e) => {
+            Menu.by-key = true;
+            if (e.text == Key.DownArrow) {
+                root.at = root.at >= root.last ? 0 : root.at + 1;
+            } else if (e.text == Key.UpArrow) {
+                root.at = root.at <= 0 ? root.last : root.at - 1;
+            } else if (e.text == Key.Home) {
+                root.at = 0;
+            } else if (e.text == Key.End) {
+                root.at = root.last;
+            } else if (e.text == Key.Return || e.text == " ") {
+                root.picked-kind = Menu.kind;
+                root.choose(root.at);
+            } else if (e.text == Key.Escape || e.text == Key.Tab || e.text == Key.Backtab) {
+                Menu.close();
+            }
+            accept
+        }
+    }
+    TouchArea {
+        clicked => {
+            Menu.by-key = false;
+            Menu.close();
+        }
+    }
+    Rectangle {
+        x: max(8px, min(Menu.x, root.width - self.width - 8px));
+        y: Menu.bottom + 5px + self.height <= root.height - 8px ? Menu.bottom + 5px
+            : max(8px, min(Menu.top - 5px - self.height, root.height - self.height - 8px));
+        width: max(Menu.width, 196px);
+        height: root.tall;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Kf.stroke-strong;
+        background: Kf.modal;
+        drop-shadow-blur: 22px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: Kf.dark ? #00000070 : #0f172a30;
+        clip: true;
+        TouchArea { }
+        Flickable {
+            x: 5px;
+            y: 5px;
+            width: parent.width - 10px;
+            height: parent.height - 10px;
+            content-height: max(self.height, rows.preferred-height);
+            rows := VerticalLayout {
+                alignment: start;
+                for item[i] in Menu.items : MenuRow {
+                    height: root.row-height;
+                    text: item;
+                    selected: i == Menu.selected;
+                    current: i == root.at;
+                    entered => { root.at = i; }
+                    clicked => {
+                        Menu.by-key = false;
+                        root.picked-kind = Menu.kind;
+                        root.choose(i);
+                    }
+                }
+                if Menu.footer != "" : Rectangle {
+                    height: 5px;
+                    Rectangle {
+                        y: 2px;
+                        height: 1px;
+                        background: Kf.stroke;
+                    }
+                }
+                if Menu.footer != "" : MenuRow {
+                    height: root.row-height;
+                    text: Menu.footer;
+                    link: true;
+                    current: root.at == Menu.items.length;
+                    entered => { root.at = Menu.items.length; }
+                    clicked => {
+                        Menu.by-key = false;
+                        root.choose(Menu.items.length);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Scrolls only when the window had to be smaller than its content.
+export component Scroll inherits Rectangle {
+    in property <length> content;
+    // Goes up or down with Page Up and Page Down.
+    in property <int> steps;
+    property <int> seen;
+    changed steps => {
+        flick.content-y = min(0px, max(root.height - flick.content-height,
+            flick.content-y - (root.steps - root.seen) * root.height * 0.7));
+        root.seen = root.steps;
+    }
+    init => { root.seen = root.steps; }
+    flick := Flickable {
+        interactive: self.content-height > self.height;
+        content-width: self.width;
+        content-height: max(self.height, root.content);
+        @children
+    }
+    if flick.content-height > flick.height : Rectangle {
+        x: parent.width - 6px;
+        width: 3px;
+        height: max(24px, root.height * (root.height / flick.content-height));
+        y: 4px + (root.height - self.height - 8px) * (-flick.content-y / (flick.content-height - root.height));
+        border-radius: 1.5px;
+        background: Kf.text-3;
+    }
+}

@@ -24,7 +24,7 @@ pub fn info_report(timeout: Duration) -> (String, bool) {
                 if info.trusted {
                     "https"
                 } else {
-                    "plain http fallback (untrusted, ordering only)"
+                    "secondary HTTPS provider (ordering only)"
                 },
                 netid::current(info.trusted_asn()),
             );

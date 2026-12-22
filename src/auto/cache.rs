@@ -6,6 +6,7 @@
 //! [`MAX_NETWORKS`] networks are kept (the oldest are dropped) and a corrupt file gives an
 //! empty cache. Writes are atomic (temp file + rename). Nothing is ever stored under `unknown`.
 
+use crate::config::DnsProvider;
 use crate::engine::StrategyId;
 use crate::targets::normalize_entry;
 use anyhow::{Context, Result};
@@ -85,11 +86,20 @@ impl Entry {
 pub struct Cache {
     path: Option<PathBuf>,
     map: BTreeMap<String, Entry>,
+    dns: BTreeMap<String, DnsEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct DnsEntry {
+    provider: DnsProvider,
+    verified_at: u64,
 }
 
 #[derive(Serialize)]
 struct FileOut<'a> {
     networks: &'a BTreeMap<String, Entry>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    dns_networks: &'a BTreeMap<String, DnsEntry>,
 }
 
 /// A network id is a 16-hex hash or `asn:<n>`; anything else (and `unknown`) is refused.
@@ -124,9 +134,10 @@ impl Cache {
         let mut c = Cache {
             path: Some(path.to_path_buf()),
             map: BTreeMap::new(),
+            dns: BTreeMap::new(),
         };
         match read_capped(path) {
-            Ok(Some(text)) => c.map = parse(&text, path),
+            Ok(Some(text)) => (c.map, c.dns) = parse(&text, path),
             Ok(None) => {}
             Err(e) => tracing::warn!("ignoring cache {}: {e:#}", path.display()),
         }
@@ -143,6 +154,24 @@ impl Cache {
 
     pub fn get(&self, netid: &str) -> Option<&Entry> {
         self.map.get(netid)
+    }
+
+    pub fn dns_provider(&self, netid: &str) -> Option<DnsProvider> {
+        self.dns.get(netid).map(|e| e.provider)
+    }
+
+    /// Store only a verified built-in provider, independently of the DPI selection cache.
+    pub fn remember_dns(&mut self, netid: &str, provider: DnsProvider, at: u64) -> bool {
+        if !valid_key(netid) || self.dns_provider(netid) == Some(provider) {
+            return false;
+        }
+        self.dns.insert(netid.to_owned(), DnsEntry { provider, verified_at: at });
+        while self.dns.len() > MAX_NETWORKS {
+            let oldest = self.dns.iter().filter(|(k, _)| k.as_str() != netid)
+                .min_by_key(|(k, e)| (e.verified_at, *k)).map(|(k, _)| k.clone());
+            if let Some(k) = oldest { self.dns.remove(&k); } else { break; }
+        }
+        true
     }
 
     /// [`Cache::put`] for an entry about which only the strategy is known.
@@ -206,6 +235,7 @@ impl Cache {
         let text = loop {
             let text = toml::to_string_pretty(&FileOut {
                 networks: &persisted,
+                dns_networks: &self.dns,
             })
             .context("serializing cache")?;
             if text.len() as u64 <= MAX_FILE_BYTES {
@@ -218,6 +248,7 @@ impl Cache {
                         || !e.open.is_empty()
                         || !e.opened.is_empty()
                         || !e.closed.is_empty()
+                        || !e.sites.is_empty()
                 })
                 .min_by_key(|(_, e)| e.verified_at)
             else {
@@ -254,7 +285,7 @@ fn read_capped(path: &Path) -> Result<Option<String>> {
     Ok(Some(String::from_utf8(buf).context("not UTF-8")?))
 }
 
-fn parse(text: &str, path: &Path) -> BTreeMap<String, Entry> {
+fn parse(text: &str, path: &Path) -> (BTreeMap<String, Entry>, BTreeMap<String, DnsEntry>) {
     let table: toml::Table = match toml::from_str(text) {
         Ok(t) => t,
         Err(e) => {
@@ -264,7 +295,7 @@ fn parse(text: &str, path: &Path) -> BTreeMap<String, Entry> {
                 path.display(),
                 e.span().map(|s| s.start)
             );
-            return BTreeMap::new();
+            return (BTreeMap::new(), BTreeMap::new());
         }
     };
     let mut out = BTreeMap::new();
@@ -294,7 +325,17 @@ fn parse(text: &str, path: &Path) -> BTreeMap<String, Entry> {
             None => break,
         };
     }
-    out
+    let mut dns: BTreeMap<String, DnsEntry> = table.get("dns_networks")
+        .and_then(toml::Value::as_table)
+        .into_iter().flatten()
+        .filter(|(k, _)| valid_key(k))
+        .filter_map(|(k, v)| v.clone().try_into().ok().map(|e| (k.clone(), e)))
+        .collect();
+    while dns.len() > MAX_NETWORKS {
+        let oldest = dns.iter().min_by_key(|(k, e)| (e.verified_at, *k)).map(|(k, _)| k.clone());
+        if let Some(k) = oldest { dns.remove(&k); } else { break; }
+    }
+    (out, dns)
 }
 
 #[cfg(test)]
@@ -324,6 +365,22 @@ mod tests {
         assert!(!dir.path().join("sub").join("cache.toml.tmp").exists());
         assert!(c2.remove("asn:47331"));
         assert!(!c2.remove("asn:47331"));
+    }
+
+    #[test]
+    fn dns_preferences_are_independent_and_per_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.toml");
+        let mut c = Cache::load(&path);
+        assert!(c.remember_dns("0123456789abcdef", DnsProvider::Quad9, 10));
+        assert!(c.remember_dns("abcdef0123456789", DnsProvider::Google, 11));
+        assert!(!c.remember_dns("unknown", DnsProvider::Cloudflare, 12));
+        assert_eq!(c.len(), 0);
+        c.save().unwrap();
+        let c = Cache::load(&path);
+        assert_eq!(c.dns_provider("0123456789abcdef"), Some(DnsProvider::Quad9));
+        assert_eq!(c.dns_provider("abcdef0123456789"), Some(DnsProvider::Google));
+        assert!(c.dns_provider("unknown").is_none());
     }
 
     #[test]

@@ -87,8 +87,19 @@ pub enum SiteState {
     Unjudged,
 }
 
+/// The engine configuration under which a site's last full measurement was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MeasurementStage {
+    PassThrough,
+    DnsOnly,
+    Dpi { strategy: StrategyId, secure_dns: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteResult {
+    /// Absent in caches written before stable site identities were introduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<sites::SiteId>,
     /// Stable card name (private when own).
     pub name: String,
     /// Original required probe group, retained even for unreachable hosts.
@@ -102,6 +113,9 @@ pub struct SiteResult {
     /// The user put it on the list.
     pub own: bool,
     pub state: SiteState,
+    /// Absent for legacy cached measurements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measurement: Option<MeasurementStage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +193,7 @@ impl Ask<'_> {
         sites::exam(self.cfg)
             .into_iter()
             .map(|e| SiteResult {
+                id: Some(e.id),
                 name: e.name,
                 probes: e.hosts.clone(),
                 hosts: e.hosts.clone(),
@@ -186,6 +201,7 @@ impl Ask<'_> {
                 unjudged_hosts: e.hosts,
                 own: e.own,
                 state: SiteState::Unjudged,
+                measurement: None,
             })
             .collect()
     }
@@ -298,6 +314,11 @@ where
             .map(|(h, _)| h.clone())
             .collect();
         site.update_state(false);
+        site.measurement = Some(if ask.cfg.dns == crate::config::DnsChoice::Off {
+            MeasurementStage::PassThrough
+        } else {
+            MeasurementStage::DnsOnly
+        });
     }
     Some((baseline, sites))
 }
@@ -377,6 +398,10 @@ where
     let mut found = sites.to_vec();
     let mut score = (0, 0, 0);
     for (base, site) in sites.iter().zip(&mut found) {
+        site.measurement = Some(MeasurementStage::Dpi {
+            strategy,
+            secure_dns: ask.cfg.dns != crate::config::DnsChoice::Off,
+        });
         site.open_hosts = site.hosts.iter().filter(|h| is_ok(h)).cloned().collect();
         site.unjudged_hosts = site
             .hosts
@@ -448,9 +473,9 @@ where
         !ask.fresh && e.list == list_id && (e.complete || !old)
     }) {
         let mut sites = listed;
-        recall(e, &mut sites);
+        let complete_records = recall(e, &mut sites);
         let hosts = watched(&sites);
-        if !hosts.is_empty() {
+        if complete_records && !hosts.is_empty() {
             let s = e.strategy;
             engine.set_strategy(s);
             engine.set_paused(false);
@@ -498,7 +523,12 @@ where
 
     // 3. Candidates.
     let cached = cached.map(|e| e.strategy);
-    let mut best: Option<(StrategyId, (usize, usize, usize), Vec<SiteResult>)> = None;
+    struct Candidate {
+        strategy: StrategyId,
+        score: (usize, usize, usize),
+        sites: Vec<SiteResult>,
+    }
+    let mut best: Option<Candidate> = None;
     let mut current = None;
     for c in candidate_order(cached, ask.isp.known) {
         if ask.cancelled() {
@@ -522,8 +552,12 @@ where
                     score.1
                 );
                 let full = score.0 == exam;
-                if score.1 > 0 && best.as_ref().is_none_or(|(_, old, _)| score > *old) {
-                    best = Some((c, score, found));
+                if score.1 > 0 && best.as_ref().is_none_or(|old| score > old.score) {
+                    best = Some(Candidate {
+                        strategy: c,
+                        score,
+                        sites: found,
+                    });
                 }
                 if full {
                     break;
@@ -539,7 +573,7 @@ where
     }
 
     // 4. The best one, or nothing worked.
-    let Some((s, _, sites)) = best else {
+    let Some(Candidate { strategy: s, sites, .. }) = best else {
         // The cache entry stays: a target outage must not erase a good strategy. It is
         // overwritten when another strategy wins.
         restore(engine);
@@ -635,15 +669,23 @@ fn entry_of(strategy: StrategyId, isp: &IspInfo, list: String, sites: &[SiteResu
 
 /// Restore only a record for the exact card and full probe group. The old format remains
 /// usable as a strategy hint, but could not prove every member of a site was measured.
-fn recall(e: &Entry, sites: &mut [SiteResult]) {
-    let records: HashMap<&str, &SiteResult> =
-        e.sites.iter().map(|s| (s.name.as_str(), s)).collect();
+fn recall(e: &Entry, sites: &mut [SiteResult]) -> bool {
+    let records: HashMap<&sites::SiteId, &SiteResult> = e.sites.iter()
+        .filter_map(|s| s.id.as_ref().map(|id| (id, s))).collect();
+    let legacy: HashMap<&str, &SiteResult> = e.sites.iter()
+        .filter(|s| s.id.is_none()).map(|s| (s.name.as_str(), s)).collect();
+    let mut complete = true;
     for site in sites {
-        let Some(saved) = records.get(site.name.as_str()) else {
+        let Some(saved) = site.id.as_ref().and_then(|id| records.get(id))
+            .or_else(|| legacy.get(site.name.as_str())) else {
+            complete = false;
             continue;
         };
         let valid = saved.probes == site.probes
             && saved.own == site.own
+            && saved.measurement.is_none_or(|stage| {
+                matches!(stage, MeasurementStage::Dpi { strategy, .. } if strategy == e.strategy)
+            })
             && saved.hosts.len() == site.probes.len()
             && saved.hosts.iter().zip(&site.probes).all(|(h, original)| {
                 h == original
@@ -662,10 +704,17 @@ fn recall(e: &Entry, sites: &mut [SiteResult]) {
                 .len()
                 == saved.open_hosts.len() + saved.unjudged_hosts.len();
         if valid {
+            let id = site.id.clone();
+            let name = site.name.clone();
             site.clone_from(saved);
+            site.id = id;
+            site.name = name;
             site.update_state(saved.state == SiteState::Opened);
+        } else {
+            complete = false;
         }
     }
+    complete
 }
 
 #[cfg(test)]
@@ -997,6 +1046,39 @@ mod tests {
             !w.pause_calls.contains(&true),
             "no baseline when cache hits"
         );
+        assert!(r.sites.iter().all(|s| s.id.is_some()
+            && s.measurement == Some(MeasurementStage::Dpi {
+                strategy: FakeTtl,
+                secure_dns: true,
+            })));
+    }
+
+    #[test]
+    fn legacy_cache_records_get_the_current_site_identity() {
+        let mut cache = remembers(FakeTtl);
+        let mut entry = cache.get(NET).unwrap().clone();
+        for site in &mut entry.sites {
+            site.id = None;
+            site.measurement = None;
+        }
+        assert!(cache.put(NET, entry));
+        let r = select(&Config::default(), blocked(&[FakeTtl]), cache);
+        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
+        assert!(!r.w.lock().unwrap().pause_calls.contains(&true));
+        assert_eq!(r.sites.iter().filter_map(|s| s.id.clone()).collect::<Vec<_>>(),
+            sites::exam(&Config::default()).into_iter().map(|s| s.id).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_cache_missing_one_site_is_only_a_strategy_hint() {
+        let mut cache = remembers(FakeTtl);
+        let mut entry = cache.get(NET).unwrap().clone();
+        entry.sites.pop();
+        assert!(cache.put(NET, entry));
+        let r = select(&Config::default(), blocked(&[FakeTtl]), cache);
+        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
+        assert!(r.w.lock().unwrap().pause_calls.contains(&true));
+        assert_eq!(r.sites.len(), sites::prefilled().len());
     }
 
     #[test]

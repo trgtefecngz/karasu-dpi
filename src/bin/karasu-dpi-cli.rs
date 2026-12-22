@@ -40,6 +40,7 @@ impl From<CliMode> for Mode {
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum CliDns {
     Off,
+    Auto,
     Cloudflare,
     Google,
     Quad9,
@@ -49,6 +50,7 @@ impl From<CliDns> for DnsChoice {
     fn from(d: CliDns) -> DnsChoice {
         match d {
             CliDns::Off => DnsChoice::Off,
+            CliDns::Auto => DnsChoice::Auto,
             CliDns::Cloudflare => DnsChoice::Cloudflare,
             CliDns::Google => DnsChoice::Google,
             CliDns::Quad9 => DnsChoice::Quad9,
@@ -436,6 +438,11 @@ fn run_supervised(
         }
         if matches!(st.state, State::Failed(_)) {
             eprintln!("error: the supervisor gave up: {}", st.state);
+            code = EXIT_ENGINE;
+            break;
+        }
+        if st.state == State::Offline {
+            eprintln!("Internet connection lost; engine and DNS stopped.");
             code = EXIT_ENGINE;
             break;
         }

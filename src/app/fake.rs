@@ -7,12 +7,13 @@ use crate::auto::cache::Cache;
 use crate::auto::monitor::{Deps, EngineApi, EngineFactory, IspLookup, NetIdSource, SystemClock};
 use crate::auto::probe::Prober;
 use crate::cli::ProbeResult;
-use crate::config::{Config, IspChoice};
+use crate::compare;
+use crate::config::{Config, DnsChoice, IspChoice};
 use crate::diag::Progress;
-use crate::dns::intercept::DnsStats;
+use crate::dns::intercept::{DnsStats, ResolverReadiness};
 use crate::engine::{EngineOptions, StatsSnapshot, StrategyId};
 use crate::net::isp::{IspInfo, KnownIsp};
-use crate::net::netid::{net_id_from, NetId};
+use crate::net::netid::{net_id_from, netid_from, Link, LinkKind, NetId};
 use crate::scan::Found;
 use crate::sites;
 use std::path::Path;
@@ -40,6 +41,8 @@ pub struct WorldState {
     pub scan_time: Duration,
     pub autostart: bool,
     pub autostart_fails: bool,
+    /// The network the PC is on.
+    pub link: Option<u8>,
     opts: Option<EngineOptions>,
     engines: usize,
     starts: usize,
@@ -49,6 +52,8 @@ pub struct WorldState {
 #[derive(Debug, Clone)]
 pub enum Rule {
     Open,
+    /// Opens as soon as names go through Secure DNS.
+    NeedsDns,
     /// Only these strategies get through.
     Needs(Vec<StrategyId>),
     /// No connection at all, whatever the strategy.
@@ -78,6 +83,7 @@ impl World {
                 scans: 0,
                 autostart: false,
                 autostart_fails: false,
+                link: None,
                 opts: None,
                 engines: 0,
                 starts: 0,
@@ -120,11 +126,23 @@ impl World {
         self.lock().starts
     }
 
+    /// The connection test on this world.
+    pub fn compare_deps(&self) -> compare::Deps {
+        compare::Deps {
+            engine: Box::new(self.clone()),
+            prober: Arc::new(self.clone()),
+            timeout: Duration::from_secs(3),
+            settle: self.settle,
+            flush_dns: Box::new(|| {}),
+        }
+    }
+
     /// A backend that keeps its config and reports in `dir`.
     pub fn backend(&self, dir: &Path) -> Backend {
         let (me, diag_world, out) = (self.clone(), self.clone(), dir.to_path_buf());
         let (get_world, set_world) = (self.clone(), self.clone());
-        let scan_world = self.clone();
+        let (scan_world, link_world) = (self.clone(), self.clone());
+        let test_world = self.clone();
         Backend {
             start: Box::new(move |cfg: &Config| {
                 let deps = Deps {
@@ -155,6 +173,9 @@ impl World {
                 std::fs::write(&path, "This is a preview, not a real report.\n")?;
                 Ok(path)
             }),
+            compare: Box::new(move |cfg, known, cancel, progress| {
+                compare::run(test_world.compare_deps(), cfg, known, cancel, progress)
+            }),
             scan: Arc::new(move |host| {
                 let pause = {
                     let mut w = scan_world.lock();
@@ -171,6 +192,13 @@ impl World {
                     ]
                 })
             }),
+            network: Box::new(move || {
+                link_world.lock().link.map(|n| Link {
+                    id: netid_from(Some([2, 0, 0, 0, 0, n]), None),
+                    kind: LinkKind::WiFi,
+                })
+            }),
+            network_poll: Duration::from_millis(100),
             config_path: dir.join("config.toml"),
             autostart: Box::new(move || get_world.lock().autostart),
             set_autostart: Box::new(move |on| {
@@ -195,9 +223,15 @@ impl EngineApi for FakeEngine {
     fn is_running(&self) -> bool {
         true
     }
+    fn packet_strategy(&self) -> Option<StrategyId> {
+        self.0.lock().opts.as_ref().and_then(|o| (!o.paused).then_some(o.strategy))
+    }
     fn dns_stats(&self) -> Option<DnsStats> {
+        let w = self.0.lock();
         Some(DnsStats {
-            breaker_open: self.0.lock().dns_down,
+            breaker_open: w.dns_down,
+            provider: "cloudflare",
+            readiness: if w.dns_down { ResolverReadiness::Failed } else { ResolverReadiness::Ready { latency_ms: 14 } },
             ..DnsStats::default()
         })
     }
@@ -245,6 +279,9 @@ impl Prober for World {
             _ if control => true,
             Some(Rule::Open) => true,
             Some(Rule::Needs(list)) => helps(&list),
+            Some(Rule::NeedsDns) => {
+                !w.dns_down && w.opts.as_ref().is_some_and(|o| o.dns != DnsChoice::Off)
+            }
             Some(Rule::Dead) => return ProbeResult::NoConnect,
             None => !w.blocked || helps(&w.working),
         };
@@ -280,44 +317,45 @@ impl IspLookup for World {
 
 /// The preview exe: the real tray app over [`World`]. Arguments, in any order: a scenario
 /// (`blocked` is the default, `open`, `partial`, `none-works`, `offline`, `error-<code>`, `dns-down`),
-/// `slow-stop`, `fast`, and `light` or `dark`. For screenshots: `stay` keeps the panel open,
-/// `card-<n>` starts on My sites with card n open, `empty` and `own` replace the list, and
-/// `connect` connects at once.
+/// `slow-stop`, `fast`, `light` or `dark`, `update` (a newer version exists), and `empty` or `own`
+/// to replace the list. `stay` keeps the panel open without the focus. `script=<file>` plays a
+/// file of steps, see [`play`]; `home=<folder>` keeps the settings there.
 #[cfg(feature = "preview")]
 pub fn run_preview() -> i32 {
     use super::{run_ui, win, Setup};
     const NAME: &str = "KarasuDPI-preview";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
+    let value = |name: &str| args.iter().find_map(|a| a.strip_prefix(name));
     let fast = has("fast");
     let world = World::new(Duration::from_millis(if fast { 1 } else { 300 }));
     world.edit(|w| {
+        w.probe_time = Duration::from_millis(if fast { 20 } else { 700 });
         if !fast {
-            w.probe_time = Duration::from_millis(700);
             w.diag_step = Duration::from_millis(700);
+            w.scan_time = Duration::from_millis(1500);
         }
+        w.link = Some(1);
         w.blocked = !has("open");
         w.offline = has("offline");
         w.dns_down = has("dns-down");
+        w.rules = vec![("pastebin.com", Rule::Open), ("wattpad.com", Rule::NeedsDns)];
         if has("partial") {
-            w.rules = vec![
+            w.rules.extend([
                 ("roblox.com", Rule::Needs(vec![StrategyId::SplitSni])),
-                ("wattpad.com", Rule::Open),
                 ("archive.ph", Rule::Dead),
-            ];
+            ]);
         }
         if has("none-works") {
             w.working.clear();
+            w.rules.clear();
         }
         if has("slow-stop") {
             w.stop_time = Duration::from_secs(4);
         }
-        w.start_error = args
-            .iter()
-            .find_map(|a| a.strip_prefix("error-"))
-            .and_then(|c| c.parse().ok());
+        w.start_error = value("error-").and_then(|c| c.parse().ok());
     });
-    let dir = std::env::temp_dir().join(NAME);
+    let dir = value("home=").map_or_else(|| std::env::temp_dir().join(NAME), Into::into);
     let logs_dir = dir.join("logs");
     if std::fs::create_dir_all(&logs_dir).is_err() {
         return 1;
@@ -344,20 +382,26 @@ pub fn run_preview() -> i32 {
         }
         let _ = cfg.save(&dir.join("config.toml"));
     }
+    let script = value("script=").map(str::to_owned);
+    let newer = has("update");
     let setup = Setup {
         backend: world.backend(&dir),
         logs_dir,
         stay: has("stay"),
-        card: args
-            .iter()
-            .find_map(|a| a.strip_prefix("card-"))
-            .and_then(|n| n.parse().ok()),
         quiet: has("--autostart"),
         dark: if has("dark") {
             Some(true)
         } else {
             has("light").then_some(false)
         },
+        check_update: Arc::new(move || Ok(newer.then(|| "26.12.3".to_owned()))),
+        first_check: Duration::from_millis(100),
+        ready: script.map(|file| {
+            Box::new(move || {
+                let steps = std::fs::read_to_string(&file).unwrap_or_default();
+                play(steps.lines().map(str::to_owned).collect());
+            }) as Box<dyn FnOnce()>
+        }),
     };
     let code = match run_ui(setup, instance) {
         Ok(()) => 0,
@@ -369,4 +413,122 @@ pub fn run_preview() -> i32 {
     tracing::info!("exit with {} engines left", world.engines());
     drop(guard);
     code
+}
+
+/// Play steps on the panel, one line each: `wait <ms>`, `click <x> <y>`, `move <x> <y>`, `rclick` (the tray menu),
+/// `key <name>` (with `ctrl+` or `shift+`), `type <text>`, `shot <file.png>`, `menushot <file.png>`, `menuesc`, `limit <height>` and
+/// `quit`. The events go to the panel itself, not through the mouse and keyboard of the PC.
+#[cfg(feature = "preview")]
+fn play(mut steps: std::collections::VecDeque<String>) {
+    use slint::platform::{Key, PointerEventButton, WindowEvent};
+    use slint::ComponentHandle;
+    let Some(step) = steps.pop_front() else {
+        return;
+    };
+    let (word, rest) = step.split_once(' ').unwrap_or((&step, ""));
+    let mut pause = 30;
+    super::with_ui(|ui| {
+        let window = ui.panel.window();
+        match word {
+            "wait" => pause = rest.trim().parse().unwrap_or(0),
+            "click" => {
+                let mut n = rest.split_whitespace().filter_map(|n| n.parse::<f32>().ok());
+                let position = slint::LogicalPosition::new(n.next().unwrap_or(0.0), n.next().unwrap_or(0.0));
+                let button = PointerEventButton::Left;
+                window.dispatch_event(WindowEvent::PointerMoved { position });
+                window.dispatch_event(WindowEvent::PointerPressed { position, button });
+                window.dispatch_event(WindowEvent::PointerReleased { position, button });
+                window.dispatch_event(WindowEvent::PointerExited);
+            }
+            "move" => {
+                let mut n = rest.split_whitespace().filter_map(|n| n.parse::<f32>().ok());
+                let position = slint::LogicalPosition::new(n.next().unwrap_or(0.0), n.next().unwrap_or(0.0));
+                window.dispatch_event(WindowEvent::PointerMoved { position });
+            }
+            "rclick" => ui.open_menu(),
+            "key" => {
+                let (modifier, name) = rest.split_once('+').map_or((None, rest), |(m, n)| (Some(m), n));
+                let modifier = modifier.map(|m| if m == "ctrl" { Key::Control } else { Key::Shift });
+                let text: slint::SharedString = match name {
+                    "tab" if modifier == Some(Key::Shift) => Key::Backtab.into(),
+                    "tab" => Key::Tab.into(),
+                    "enter" => Key::Return.into(),
+                    "esc" => Key::Escape.into(),
+                    "left" => Key::LeftArrow.into(),
+                    "right" => Key::RightArrow.into(),
+                    "up" => Key::UpArrow.into(),
+                    "down" => Key::DownArrow.into(),
+                    "pgdn" => Key::PageDown.into(),
+                    "space" => " ".into(),
+                    other => other.into(),
+                };
+                if let Some(m) = modifier {
+                    window.dispatch_event(WindowEvent::KeyPressed { text: m.into() });
+                }
+                window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                window.dispatch_event(WindowEvent::KeyReleased { text });
+                if let Some(m) = modifier {
+                    window.dispatch_event(WindowEvent::KeyReleased { text: m.into() });
+                }
+            }
+            "type" => {
+                for c in rest.chars() {
+                    window.dispatch_event(WindowEvent::KeyPressed { text: c.into() });
+                    window.dispatch_event(WindowEvent::KeyReleased { text: c.into() });
+                }
+            }
+            "limit" => ui.panel.set_limit(rest.trim().parse().unwrap_or(2000.0)),
+            "shot" | "menushot" => {
+                let window = if word == "shot" { window } else { ui.menu.window() };
+                let done = window
+                    .take_snapshot()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|p| Ok(std::fs::write(rest, png(p.width(), p.height(), p.as_bytes()))?));
+                if let Err(e) = done {
+                    tracing::error!("no picture {rest}: {e:#}");
+                }
+            }
+            "menuesc" => {
+                let text: slint::SharedString = Key::Escape.into();
+                ui.menu.window().dispatch_event(WindowEvent::KeyPressed { text });
+            }
+            "quit" => ui.exit(),
+            "" => {}
+            other => tracing::error!("unknown step {other}"),
+        }
+    });
+    slint::Timer::single_shot(Duration::from_millis(pause), move || play(steps));
+}
+
+/// A picture file from RGBA pixels.
+#[cfg(feature = "preview")]
+fn png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(rgba.len() + height as usize);
+    for line in rgba.chunks(width as usize * 4) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut part = |kind: &[u8; 4], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let from = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let crc = out[from..].iter().fold(!0u32, |mut c, b| {
+            c ^= u32::from(*b);
+            for _ in 0..8 {
+                c = if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+            c
+        });
+        out.extend((!crc).to_be_bytes());
+    };
+    let mut head = Vec::new();
+    head.extend(width.to_be_bytes());
+    head.extend(height.to_be_bytes());
+    head.extend([8, 6, 0, 0, 0]);
+    part(b"IHDR", &head);
+    part(b"IDAT", &miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6));
+    part(b"IEND", &[]);
+    out
 }

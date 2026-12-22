@@ -11,13 +11,16 @@ mod win;
 use crate::auto::cache::Cache;
 use crate::auto::monitor::{self, State};
 use crate::auto::select::{SiteResult, SiteState};
-use crate::config::{DnsChoice, Mode, StrategyChoice};
-use crate::{diag, logging, platform, sites};
+use crate::compare::{self, Comparison, Skip, Stage, StageResult, Verdict};
+use crate::config::{
+    Config, DnsChoice, IspChoice, Mode, StrategyChoice, ThemeChoice, DEFAULT_PROFILE,
+};
+use crate::{diag, logging, platform, sites, update};
 use anyhow::{Context, Result};
 use control::{Backend, Cmd, Controller, Event, Phase, View};
-use sites::Site;
+use sites::{Site, SiteId};
 use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
-use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -27,7 +30,10 @@ use std::time::{Duration, Instant};
 mod ui {
     slint::include_modules!();
 }
-use ui::{Choice, Page, Panel, SiteRow, Tone, Tray};
+use ui::{
+    Action, AddressRow, App, Cell as TestCell, Jump, Kf, Menu, MenuKind, Panel, SiteRow, StageCard,
+    TestRow, Tone, Tray, TrayMenu,
+};
 
 /// Space between the panel and the screen edges.
 const MARGIN: f64 = 12.0;
@@ -40,6 +46,29 @@ const START_GRACE: Duration = Duration::from_millis(1500);
 /// the process ends anyway, and Windows closes the driver handles.
 const EXIT_LIMIT: Duration = Duration::from_secs(20);
 
+/// Rows on one page of the test, of the site list, and of a site's addresses without and with
+/// suggestions above them. As many as fit without scrolling; the ui files have the same heights.
+const TEST_ROWS: usize = 4;
+const SITE_ROWS: usize = 6;
+const ADDRESS_ROWS: usize = 14;
+const ADDRESS_ROWS_REVIEW: usize = 8;
+/// Suggestions shown at once.
+const CANDIDATES: usize = 2;
+/// The panel is never taller than this part of the usable screen.
+const MAX_PART: f64 = 0.88;
+const TOAST_TIME: Duration = Duration::from_millis(3500);
+/// How often it is looked whether a check for updates is due, and how old an answer may be.
+const UPDATE_POLL: Duration = Duration::from_secs(30 * 60);
+const UPDATE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// The first look, after the connection had time to come up.
+const UPDATE_FIRST: Duration = Duration::from_secs(20);
+/// The pages of the large panel.
+const TAB_SITES: i32 = 0;
+const TAB_NETWORK: i32 = 1;
+const TAB_TEST: i32 = 2;
+
+type CheckUpdate = dyn Fn() -> Result<Option<String>> + Send + Sync;
+
 /// How the app differs between the real exe and the preview.
 struct Setup {
     backend: Backend,
@@ -48,10 +77,12 @@ struct Setup {
     quiet: bool,
     /// Fixed dark (true) or light theme; `None` follows Windows.
     dark: Option<bool>,
-    /// For screenshots of the preview: stay open without the focus, and start on My sites with
-    /// this card open.
+    /// For the preview: stay open without the focus.
     stay: bool,
-    card: Option<usize>,
+    check_update: Arc<CheckUpdate>,
+    first_check: Duration,
+    /// Runs once the panel is there.
+    ready: Option<Box<dyn FnOnce()>>,
 }
 
 /// The release exe. Returns the process exit code.
@@ -96,7 +127,9 @@ pub fn run() -> i32 {
         quiet: std::env::args().any(|a| a == platform::autostart::ARG),
         dark: None,
         stay: false,
-        card: None,
+        check_update: Arc::new(update::check),
+        first_check: UPDATE_FIRST,
+        ready: None,
     };
     let code = match run_ui(setup, instance) {
         Ok(()) => 0,
@@ -127,7 +160,12 @@ fn real_backend() -> Backend {
             deps.cancel = cancel;
             diag::run(&deps, cfg, progress)
         }),
+        compare: Box::new(|cfg, known, cancel, progress| {
+            compare::run(compare::Deps::real(), cfg, known, cancel, progress)
+        }),
         scan: Arc::new(crate::scan::ask),
+        network: Box::new(crate::net::netid::current_link),
+        network_poll: control::NETWORK_POLL,
         config_path: platform::paths::config_path(),
         autostart: Box::new(platform::autostart::sync),
         set_autostart: Box::new(platform::autostart::set),
@@ -157,23 +195,38 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
         .context("select the window backend")?;
     let ui = Rc::new(Ui {
         panel: Panel::new().context("create the panel")?,
+        menu: TrayMenu::new().context("create the tray menu")?,
         tray: Tray::new().context("create the tray icon")?,
         ctl: RefCell::new(None),
-        choices: RefCell::new(None),
-        dns_list: RefCell::new(Vec::new()),
+        view: RefCell::new(None),
         sites: RefCell::new(Vec::new()),
         sites_changed: Cell::new(false),
-        results: RefCell::new(Vec::new()),
+        lists_sent: Cell::new(0),
+        search: RefCell::new(String::new()),
+        selected: RefCell::new(None),
+        sites_page: Cell::new(0),
+        address_page: Cell::new(0),
+        test_page: Cell::new(0),
+        undo: RefCell::new(None),
+        toast_timer: slint::Timer::default(),
+        missed: Cell::new(None),
         site_rows: Rc::new(VecModel::default()),
-        open_card: Cell::new(None),
+        address_rows: Rc::new(VecModel::default()),
+        menu_hidden_at: Cell::new(None),
+        update_timer: slint::Timer::default(),
+        first_check: setup.first_check,
+        check_update: setup.check_update,
+        update_checked: Cell::new(None),
+        update_asking: Cell::new(false),
+        update_hidden: Cell::new(false),
         stay: setup.stay,
         hidden_at: Cell::new(None),
         started_at: Cell::new(None),
         dark: setup.dark,
+        theme: Cell::new(ThemeChoice::System),
         logs_dir: setup.logs_dir,
         exit_timer: slint::Timer::default(),
     });
-    ui.panel.set_site_rows(ui.site_rows.clone().into());
     ui.wire();
     UI.with(|u| *u.borrow_mut() = Some(ui));
 
@@ -190,8 +243,16 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
         let _ = slint::invoke_from_event_loop(|| with_ui(Ui::open_on_start));
     })?;
     slint::spawn_local(async move {
-        if !win::allow_tray_clicks() {
-            tracing::warn!("the tray window was not found");
+        match win::allow_tray_clicks() {
+            Some(tray) => {
+                let asked = || {
+                    let _ = slint::invoke_from_event_loop(|| with_ui(Ui::open_menu));
+                };
+                if !win::catch_tray_menu(tray, asked) {
+                    tracing::warn!("the tray icon keeps Windows' own menu");
+                }
+            }
+            None => tracing::warn!("the tray window was not found"),
         }
         if quiet {
             return;
@@ -203,11 +264,8 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
             let _ = panel.window().winit_window().await;
         }
         with_ui(Ui::open_on_start);
-        if let Some(card) = setup.card {
-            with_ui(|ui| {
-                ui.panel.set_page(Page::Sites);
-                ui.open_site(card);
-            });
+        if let Some(ready) = setup.ready {
+            ready();
         }
     })
     .context("schedule the first opening")?;
@@ -219,60 +277,313 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
 
 struct Ui {
     panel: Panel,
+    menu: TrayMenu,
     tray: Tray,
     ctl: RefCell<Option<Controller>>,
-    /// The choices the option lists were last filled for.
-    choices: RefCell<Option<(Mode, StrategyChoice, DnsChoice)>>,
-    /// What the rows of the Secure DNS list stand for.
-    dns_list: RefCell<Vec<DnsChoice>>,
+    /// The last state the worker told.
+    view: RefCell<Option<View>>,
     /// The user's list as the panel shows it. Changes are sent as one when the user leaves the
-    /// page, because each one reconnects.
+    /// page, because some of them reconnect.
     sites: RefCell<Vec<Site>>,
     sites_changed: Cell<bool>,
-    /// What the last search found, for the cards.
-    results: RefCell<Vec<SiteResult>>,
+    /// How many lists were sent; the worker says how many it has taken over.
+    lists_sent: Cell<u32>,
+    search: RefCell<String>,
+    /// The site whose addresses are shown.
+    selected: RefCell<Option<SiteId>>,
+    sites_page: Cell<usize>,
+    address_page: Cell<usize>,
+    test_page: Cell<usize>,
+    /// The list before the last removal, while its message offers to undo it.
+    undo: RefCell<Option<Vec<Site>>>,
+    toast_timer: slint::Timer,
+    /// An error that came while the panel was closed, such as a list that could not be saved.
+    missed: Cell<Option<String>>,
     site_rows: Rc<VecModel<SiteRow>>,
-    /// The card that shows its addresses.
-    open_card: Cell<Option<usize>>,
+    address_rows: Rc<VecModel<AddressRow>>,
+    menu_hidden_at: Cell<Option<Instant>>,
+    update_timer: slint::Timer,
+    first_check: Duration,
+    check_update: Arc<CheckUpdate>,
+    /// When GitHub last answered.
+    update_checked: Cell<Option<Instant>>,
+    update_asking: Cell<bool>,
+    /// The user chose "Later"; the strip stays away until the next start.
+    update_hidden: Cell<bool>,
     stay: bool,
     /// When the panel last lost the focus.
     hidden_at: Cell<Option<Instant>>,
     /// When the panel was opened by starting the app; see [`START_GRACE`].
     started_at: Cell<Option<Instant>>,
     dark: Option<bool>,
+    theme: Cell<ThemeChoice>,
     logs_dir: PathBuf,
     /// Runs from the Exit command on.
     exit_timer: slint::Timer,
 }
 
+impl From<text::Tone> for Tone {
+    fn from(t: text::Tone) -> Tone {
+        match t {
+            text::Tone::Off => Tone::Off,
+            text::Tone::Busy => Tone::Busy,
+            text::Tone::Good => Tone::Good,
+            text::Tone::Warning => Tone::Warning,
+            text::Tone::Error => Tone::Error,
+        }
+    }
+}
+
+impl From<text::Action> for Action {
+    fn from(a: text::Action) -> Action {
+        match a {
+            text::Action::None => Action::None,
+            text::Action::Connect => Action::Connect,
+            text::Action::Disconnect => Action::Disconnect,
+            text::Action::Retry => Action::Retry,
+            text::Action::Cancel => Action::Cancel,
+        }
+    }
+}
+
+/// Bring a model to these rows. Rows that stay keep their place, so a click does not lose the
+/// keyboard focus and a switch can glide.
+fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        match model.row_data(i) {
+            Some(old) if old == row => {}
+            Some(_) => model.set_row_data(i, row),
+            None => model.push(row),
+        }
+    }
+}
+
+fn strings<'a>(rows: impl IntoIterator<Item = &'a str>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from_iter(rows.into_iter().map(SharedString::from)))
+}
+
+/// Number of pages for `rows`, at least one.
+fn pages(rows: usize, on_page: usize) -> usize {
+    rows.div_ceil(on_page).max(1)
+}
+
+/// The letter and colour a site is recognised by.
+fn face_of(site: &Site) -> (SharedString, i32) {
+    let title = site.title();
+    let letter = title.chars().find(|c| c.is_alphanumeric()).unwrap_or('?');
+    let category = match site.name.as_str() {
+        "Discord" => 8,
+        "Roblox" => 7,
+        "Wattpad" => 1,
+        "Pastebin" => 5,
+        "Bitly" => 11,
+        "archive.today" => 2,
+        name => (name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b.into())) % 12) as i32,
+    };
+    (letter.to_uppercase().to_string().into(), category)
+}
+
+/// The Secure DNS choices in the order of the list. The custom address is filled in when picked.
+const DNS_ROWS: [DnsChoice; 6] = [
+    DnsChoice::Auto,
+    DnsChoice::Cloudflare,
+    DnsChoice::Google,
+    DnsChoice::Quad9,
+    DnsChoice::Custom(String::new()),
+    DnsChoice::Off,
+];
+
 impl Ui {
+    fn app(&self) -> App<'_> {
+        self.panel.global::<App>()
+    }
+
     fn wire(&self) {
-        let p = &self.panel;
-        p.on_toggle(|| with_ui(Ui::toggle));
-        p.on_retry(|| with_ui(|ui| ui.send(Cmd::Retry)));
-        p.on_open_logs(|| with_ui(|ui| win::open_folder(&ui.logs_dir)));
-        p.on_diagnose(|| with_ui(|ui| ui.send(Cmd::Diagnose)));
-        p.on_cancel_diagnose(|| {
+        let a = self.app();
+        a.set_version(env!("CARGO_PKG_VERSION").into());
+        a.set_sites(self.site_rows.clone().into());
+        a.set_addresses(self.address_rows.clone().into());
+        a.set_dnses(strings(DNS_ROWS.iter().map(text::dns_name)));
+        a.set_methods(strings(
+            std::iter::once("Auto").chain(text::METHODS.iter().map(|(_, name, _)| *name)),
+        ));
+        // One of a few pairs of corners, another one with each start.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        self.panel.set_light((nanos / 100 % 6) as i32);
+
+        a.on_act(|action| with_ui(|ui| ui.act(action)));
+        a.on_follow(|_| with_ui(Ui::follow));
+        a.on_show_tab(|tab| with_ui(|ui| ui.show_tab(tab)));
+        a.on_show_compact(|| with_ui(Ui::show_compact));
+
+        a.on_set_general(|on| {
+            let mode = if on { Mode::General } else { Mode::Targeted };
+            with_ui(|ui| ui.send(Cmd::SetMode(mode)));
+        });
+        a.on_set_quic(|on| with_ui(|ui| ui.send(Cmd::SetQuicBlock(on))));
+        a.on_set_udp(|on| with_ui(|ui| ui.send(Cmd::SetUdpFake(on))));
+        a.on_set_custom_dns(|url| {
+            with_ui(|ui| ui.send(Cmd::SetDns(DnsChoice::Custom(url.trim().to_owned()))));
+        });
+        a.on_set_auto_profile(|on| with_ui(|ui| ui.send(Cmd::SetAutoProfile(on))));
+        a.on_create_profile(|n| with_ui(|ui| ui.send(Cmd::CreateProfile(n.into()))));
+        a.on_rename_profile(|n| with_ui(|ui| ui.send(Cmd::RenameProfile(n.into()))));
+        a.on_save_profile(|| with_ui(|ui| ui.send(Cmd::SaveProfile)));
+        a.on_delete_profile(|| with_ui(|ui| ui.send(Cmd::DeleteProfile)));
+
+        a.on_search(|q| {
             with_ui(|ui| {
-                if let Some(c) = &*ui.ctl.borrow() {
-                    c.cancel_diag();
+                *ui.search.borrow_mut() = q.into();
+                ui.sites_page.set(0);
+                ui.show_sites();
+            });
+        });
+        a.on_go_sites(|p| with_ui(|ui| ui.go_sites(p)));
+        a.on_add_site(|title, host| {
+            let mut added = false;
+            with_ui(|ui| added = ui.add_site(&title, &host));
+            added
+        });
+        a.on_remove_site(|i| with_ui(|ui| ui.remove_site(i as usize)));
+        a.on_switch_site(|i, on| {
+            with_ui(|ui| ui.edit(i as usize, |s| s.set_enabled(on)));
+        });
+        a.on_open_site(|i| {
+            with_ui(|ui| {
+                let id = ui.sites.borrow().get(i as usize).map(Site::id);
+                ui.open_site(id, 1);
+            });
+        });
+        a.on_back(|| with_ui(|ui| ui.open_site(None, -1)));
+        a.on_go_addresses(|p| with_ui(|ui| ui.go_addresses(p)));
+        a.on_add_address(|host| {
+            let mut added = false;
+            with_ui(|ui| {
+                added = ui.try_edit(|s| s.add_manual_address(&host));
+                if added {
+                    ui.go_addresses(0);
+                }
+            });
+            added
+        });
+        a.on_edit_address(|old, new| {
+            let mut done = false;
+            with_ui(|ui| {
+                done = ui.try_edit(|s| s.edit_address(&old, &new));
+                if done {
+                    ui.app().set_editing("".into());
+                }
+            });
+            done
+        });
+        a.on_remove_address(|host| {
+            with_ui(|ui| {
+                let before = ui.sites.borrow().clone();
+                if ui.try_edit(|s| s.remove_address(&host)) {
+                    ui.toast(&format!("Deleted {host}"), Tone::Error, Some(before));
                 }
             });
         });
-        p.on_pick(|page, i| with_ui(|ui| ui.pick(page, i as usize)));
+        a.on_restore_addresses(|| {
+            with_ui(|ui| {
+                ui.try_edit(|s| {
+                    s.restore_removed();
+                    Ok(())
+                });
+            });
+        });
+        a.on_switch_address(|host, on| {
+            with_ui(|ui| {
+                ui.try_edit(|s| {
+                    s.switch(&host, on);
+                    Ok(())
+                });
+            });
+        });
+        a.on_discover(|| {
+            with_ui(|ui| {
+                // The worker must know a site that was added just now.
+                ui.send_sites();
+                let id = ui.selected.borrow().clone();
+                if let Some(id) = id {
+                    ui.send(Cmd::Discover(id));
+                }
+            });
+        });
+        a.on_approve(|host| {
+            with_ui(|ui| {
+                ui.try_edit(|s| s.approve_discovery(&host));
+            });
+        });
+        a.on_approve_all(|| {
+            with_ui(|ui| {
+                let mut left = Ok(());
+                ui.try_edit(|s| {
+                    // What was approved counts, also when not everything fitted.
+                    left = s.approve_all();
+                    Ok(())
+                });
+                if let Err(why) = left {
+                    ui.toast(why, Tone::Warning, None);
+                }
+            });
+        });
+        a.on_dismiss(|host| {
+            with_ui(|ui| {
+                let before = ui.sites.borrow().clone();
+                ui.try_edit(|s| {
+                    s.dismiss_discovery(&host);
+                    Ok(())
+                });
+                ui.toast(&format!("Dismissed {host}"), Tone::Off, Some(before));
+            });
+        });
+
+        a.on_run_test(|| with_ui(Ui::run_test));
+        a.on_copy_report(|| with_ui(Ui::copy_report));
+        a.on_go_test(|p| with_ui(|ui| ui.go_test(p)));
+
+        a.on_set_autostart(|on| with_ui(|ui| ui.send(Cmd::SetAutostart(on))));
+        a.on_set_dark(|dark| {
+            let theme = if dark { ThemeChoice::Obsidian } else { ThemeChoice::Paper };
+            with_ui(|ui| ui.send(Cmd::SetTheme(theme)));
+        });
+        a.on_set_check_updates(|on| {
+            with_ui(|ui| {
+                ui.send(Cmd::SetCheckUpdates(on));
+                if !on {
+                    ui.app().set_update("".into());
+                    ui.show_update();
+                }
+            });
+        });
+        a.on_open_update(|| win::open_page(update::PAGE));
+        a.on_later(|| {
+            with_ui(|ui| {
+                ui.update_hidden.set(true);
+                ui.show_update();
+            });
+        });
+        a.on_open_logs(|| with_ui(|ui| win::open_folder(&ui.logs_dir)));
+        a.on_full_report(|| {
+            with_ui(|ui| {
+                ui.send_sites();
+                ui.send(Cmd::Diagnose);
+            });
+        });
+        a.on_undo(|| with_ui(Ui::undo));
+
+        let m = self.panel.global::<Menu>();
+        m.on_picked(|kind, i| with_ui(|ui| ui.picked(kind, i as usize)));
+        m.on_more(|| with_ui(|ui| ui.show_tab(TAB_NETWORK)));
+
+        let p = &self.panel;
         p.on_dismiss(|| with_ui(Ui::close));
-        p.on_set_autostart(|on| with_ui(|ui| ui.send(Cmd::SetAutostart(on))));
-        p.on_add_site(|raw| {
-            let mut added = false;
-            with_ui(|ui| added = ui.add_site(&raw));
-            added
-        });
-        p.on_remove_site(|i| with_ui(|ui| ui.remove_site(i as usize)));
-        p.on_open_site(|i| with_ui(|ui| ui.open_site(i as usize)));
-        p.on_switch_address(|i, j, on| {
-            with_ui(|ui| ui.switch_address(i as usize, j as usize, on));
-        });
-        p.on_left_sites(|| with_ui(Ui::send_sites));
         p.window().on_close_requested(|| {
             with_ui(Ui::close);
             CloseRequestResponse::KeepWindowShown
@@ -283,21 +594,34 @@ impl Ui {
             }
             EventResult::Propagate
         });
+
+        let m = &self.menu;
+        m.on_chosen(|i| with_ui(|ui| ui.menu_chosen(i)));
+        m.on_dismiss(|| with_ui(Ui::close_menu));
+        m.window().on_close_requested(|| {
+            with_ui(Ui::close_menu);
+            CloseRequestResponse::KeepWindowShown
+        });
+        m.window().on_winit_window_event(|_, e| {
+            if matches!(e, winit::event::WindowEvent::Focused(false)) {
+                with_ui(Ui::close_menu);
+            }
+            EventResult::Propagate
+        });
+
         let t = &self.tray;
         t.on_open_panel(|| with_ui(Ui::tray_click));
-        t.on_toggle(|| with_ui(Ui::toggle));
-        t.on_open_logs(|| with_ui(|ui| win::open_folder(&ui.logs_dir)));
-        t.on_exit(|| with_ui(Ui::exit));
+        t.on_chosen(|i| with_ui(|ui| ui.menu_chosen(i)));
     }
 
-    // ---- panel ----
+    // ---- windows ----
 
     fn tray_click(&self) {
         let closed_now = self
             .hidden_at
             .take()
             .is_some_and(|t| t.elapsed() < REOPEN_GUARD);
-        if self.panel.get_open() {
+        if self.app().get_open() {
             self.close();
         } else if !closed_now {
             self.open();
@@ -305,7 +629,7 @@ impl Ui {
     }
 
     fn focus_lost(&self) {
-        if !self.panel.get_open() || self.stay {
+        if !self.app().get_open() || self.stay {
             return;
         }
         if self
@@ -314,7 +638,7 @@ impl Ui {
             .is_some_and(|t| t.elapsed() < START_GRACE)
         {
             // Ask once more; from then on it behaves as usual.
-            self.with_hwnd(win::to_foreground);
+            with_hwnd(self.panel.window(), win::to_foreground);
             return;
         }
         self.hidden_at.set(Some(Instant::now()));
@@ -326,58 +650,180 @@ impl Ui {
         self.open();
     }
 
+    /// Opens with the small panel.
     fn open(&self) {
         if self.exit_timer.running() {
             return;
         }
-        let dark = self.dark.unwrap_or_else(win::system_dark);
-        self.panel.set_dark(dark);
-        win::set_menu_theme(dark);
+        self.apply_theme();
+        let a = self.app();
+        if !a.get_open() {
+            a.set_advanced(false);
+        }
         self.panel.invoke_reset();
-        self.panel.set_open(true);
+        a.set_open(true);
         // Before it shows, so it does not jump; and after, because the first `show` sets the size.
         self.place();
         if let Err(e) = self.panel.show() {
             tracing::error!("cannot show the panel: {e}");
-            self.panel.set_open(false);
+            a.set_open(false);
             return;
         }
         self.place();
-        self.with_hwnd(|h| {
+        with_hwnd(self.panel.window(), |h| {
             win::round_corners(h);
             win::to_foreground(h);
         });
+        if let Some(message) = self.missed.take() {
+            self.toast(&message, Tone::Error, None);
+        }
     }
 
     fn close(&self) {
-        self.send_sites();
-        self.panel.set_open(false);
+        self.leave_sites();
+        self.clear_toast();
+        self.app().set_open(false);
         let _ = self.panel.hide();
     }
 
+    fn apply_theme(&self) {
+        let dark = self.dark.unwrap_or_else(|| match self.theme.get() {
+            ThemeChoice::System => win::system_dark(),
+            ThemeChoice::Obsidian => true,
+            ThemeChoice::Paper => false,
+        });
+        let motion = win::animations();
+        for kf in [self.panel.global::<Kf>(), self.menu.global::<Kf>()] {
+            kf.set_dark(dark);
+            kf.set_motion(motion);
+        }
+        self.tray.set_dark(win::taskbar_dark());
+        win::set_menu_theme(dark);
+    }
+
+    /// Fit the panel to the screen and put it into its corner.
     fn place(&self) {
         self.panel.window().with_winit_window(|w| {
             let (work, monitor) = win::work_area();
-            let size = w.outer_size();
-            let margin = (MARGIN * w.scale_factor()).round() as i32;
+            let scale = w.scale_factor();
+            let limit = f64::from(work.bottom - work.top) / scale * MAX_PART;
+            self.panel.set_limit(limit as f32);
+            let px = |v: f32| (f64::from(v) * scale).round() as i32;
             let (x, y) = win::corner(
                 &work,
                 &monitor,
-                size.width as i32,
-                size.height as i32,
-                margin,
+                px(self.panel.get_fit_width()),
+                px(self.panel.get_fit_height()),
+                (MARGIN * scale).round() as i32,
             );
             w.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
         });
     }
 
-    fn with_hwnd(&self, f: impl FnOnce(*mut std::ffi::c_void)) {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        self.panel.window().with_winit_window(|w| {
-            if let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) {
-                f(h.hwnd.get() as *mut std::ffi::c_void);
-            }
+    fn open_menu(&self) {
+        if self.exit_timer.running() {
+            return;
+        }
+        // The click that closed it may also be the one that asks for it.
+        if self.menu_hidden_at.take().is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
+            return;
+        }
+        self.apply_theme();
+        self.menu.invoke_reset();
+        let at = win::cursor();
+        let place = || {
+            self.menu.window().with_winit_window(|w| {
+                let (_, monitor) = win::work_area();
+                let size = w.outer_size();
+                let (x, y) = win::menu_corner(at, &monitor, size.width as i32, size.height as i32);
+                w.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+            });
+        };
+        place();
+        if let Err(e) = self.menu.show() {
+            tracing::error!("cannot show the tray menu: {e}");
+            return;
+        }
+        place();
+        with_hwnd(self.menu.window(), |h| {
+            win::round_corners(h);
+            win::to_foreground(h);
         });
+    }
+
+    fn close_menu(&self) {
+        if self.menu.window().is_visible() {
+            self.menu_hidden_at.set(Some(Instant::now()));
+            let _ = self.menu.hide();
+        }
+    }
+
+    fn menu_chosen(&self, i: i32) {
+        self.close_menu();
+        match i {
+            0 => {
+                let action = self.app().get_action();
+                self.act(action);
+            }
+            1 => self.open(),
+            2 => {
+                self.open();
+                self.show_tab(TAB_TEST);
+                self.run_test();
+            }
+            _ => self.exit(),
+        }
+    }
+
+    // ---- pages ----
+
+    fn slide(&self, direction: i32) {
+        let a = self.app();
+        a.set_pane_direction(direction);
+        a.set_pane_serial(a.get_pane_serial().wrapping_add(1));
+    }
+
+    fn show_tab(&self, tab: i32) {
+        let a = self.app();
+        let from = a.get_tab();
+        if a.get_advanced() {
+            if from == tab {
+                if tab == TAB_SITES && a.get_detail() {
+                    self.open_site(None, -1);
+                }
+                return;
+            }
+            if from == TAB_SITES {
+                self.leave_sites();
+            }
+            self.slide((tab - from).signum());
+        } else {
+            self.slide(0);
+        }
+        a.set_tab(tab);
+        if !a.get_advanced() {
+            a.set_advanced(true);
+            self.place();
+        }
+    }
+
+    fn show_compact(&self) {
+        self.leave_sites();
+        self.app().set_advanced(false);
+        self.place();
+    }
+
+    fn follow(&self) {
+        let jump = self.view.borrow().as_ref().map(|v| text::face(v).jump);
+        match jump {
+            Some(text::Jump::Inspect(id)) => {
+                self.show_tab(TAB_SITES);
+                self.open_site(Some(id), 0);
+            }
+            Some(text::Jump::Sites) => self.show_tab(TAB_SITES),
+            Some(text::Jump::Test) => self.show_tab(TAB_TEST),
+            Some(text::Jump::None) | None => {}
+        }
     }
 
     // ---- commands ----
@@ -391,154 +837,422 @@ impl Ui {
 
     /// The worker is gone; its supervisor and the engine went with it.
     fn crashed(&self) {
-        let title = "Something went wrong";
-        let p = &self.panel;
-        p.set_tone(Tone::Error);
-        p.set_headline(title.into());
-        p.set_detail(
-            "Everything is disconnected. Exit the app from its tray menu and start it again."
-                .into(),
-        );
-        p.set_is_on(false);
-        p.set_can_act(false);
-        p.set_can_retry(false);
-        p.set_diagnosing(false);
-        self.tray.set_tone(Tone::Error);
-        self.tray.set_status(title.into());
-        self.tray.set_is_on(false);
-        self.tray.set_can_toggle(false);
+        *self.view.borrow_mut() = None;
+        self.show_face(&text::Face {
+            tone: text::Tone::Error,
+            title: "Something went wrong",
+            subtitle: "Everything is disconnected. Quit the app from its tray menu and start it again.".to_owned(),
+            status: "The logs have the details".to_owned(),
+            jump: text::Jump::None,
+            action: text::Action::None,
+            action_text: "Connect",
+            primary: false,
+            calm: false,
+        });
+        let a = self.app();
+        a.set_busy(false);
+        a.set_can_change(false);
+        a.set_can_retry(false);
+        a.set_can_give_up(false);
+        a.set_testing(false);
+        a.set_reporting(false);
+        self.menu.set_can_test(false);
+        self.tray.set_can_test(false);
     }
 
-    fn toggle(&self) {
-        self.send(if self.panel.get_is_on() {
-            Cmd::Disconnect
-        } else {
-            Cmd::Connect
+    fn act(&self, action: Action) {
+        match action {
+            Action::None => {}
+            Action::Connect => {
+                self.send_sites();
+                self.send(Cmd::Connect);
+            }
+            Action::Disconnect => self.send(Cmd::Disconnect),
+            Action::Retry => self.send(Cmd::Retry),
+            Action::Cancel => {
+                if let Some(c) = &*self.ctl.borrow() {
+                    c.cancel_diag();
+                }
+            }
+        }
+    }
+
+    fn run_test(&self) {
+        if self.app().get_can_change() {
+            self.send_sites();
+            self.test_page.set(0);
+            self.send(Cmd::Test);
+        }
+    }
+
+    fn picked(&self, kind: MenuKind, i: usize) {
+        match kind {
+            MenuKind::None => {}
+            MenuKind::Method => {
+                let choice = match i.checked_sub(1) {
+                    None => Some(StrategyChoice::Auto),
+                    Some(i) => text::METHODS.get(i).map(|(s, ..)| StrategyChoice::Manual(*s)),
+                };
+                if let Some(choice) = choice {
+                    self.send(Cmd::SetMethod(choice));
+                }
+            }
+            MenuKind::Dns => {
+                let Some(choice) = DNS_ROWS.get(i).cloned() else {
+                    return;
+                };
+                let custom = matches!(choice, DnsChoice::Custom(_));
+                self.app().set_custom_dns_open(custom);
+                if !custom {
+                    self.send(Cmd::SetDns(choice));
+                    return;
+                }
+                let known = self.view.borrow().as_ref().and_then(|v| v.custom_dns.clone());
+                match known {
+                    Some(url) => self.send(Cmd::SetDns(DnsChoice::Custom(url))),
+                    // Nothing to use yet: the address is typed on the Network page.
+                    None => self.show_tab(TAB_NETWORK),
+                }
+            }
+            MenuKind::Profile => {
+                let name = self.view.borrow().as_ref().and_then(|v| v.profiles.get(i).cloned());
+                if let Some(name) = name {
+                    self.send(Cmd::UseProfile(name));
+                }
+            }
+            MenuKind::Isp => {
+                if let Some((_, stored)) = text::ISPS.get(i) {
+                    self.send(Cmd::SetIsp(stored.map_or(IspChoice::Auto, |n| IspChoice::Manual(n.to_owned()))));
+                }
+            }
+        }
+    }
+
+    fn copy_report(&self) {
+        let report = self.view.borrow().as_ref().map(|v| {
+            let mut cfg = Config {
+                sites: v.sites.clone(),
+                ..Config::default()
+            };
+            cfg.apply_network_settings(v.network.clone());
+            compare::report(&cfg, v.comparison.as_deref(), text::face(v).title, &platform::windows_version())
+        });
+        let Some(report) = report else {
+            return;
+        };
+        let mut done = Err(anyhow::anyhow!("no window"));
+        with_hwnd(self.panel.window(), |h| done = win::copy_text(h, &report));
+        match done {
+            Ok(()) => self.toast("Summary copied. Your own sites are numbered, not named.", Tone::Good, None),
+            Err(e) => {
+                tracing::warn!("cannot copy the report: {e:#}");
+                self.toast("The summary could not be copied. Try again.", Tone::Error, None);
+            }
+        }
+    }
+
+    // ---- short messages ----
+
+    /// Show a message for a moment. `undo` is the list to go back to when the user wants that.
+    fn toast(&self, message: &str, tone: Tone, undo: Option<Vec<Site>>) {
+        let a = self.app();
+        a.set_toast(message.into());
+        a.set_toast_tone(tone);
+        a.set_toast_undo(undo.is_some());
+        *self.undo.borrow_mut() = undo;
+        self.toast_timer.start(slint::TimerMode::SingleShot, TOAST_TIME, || {
+            with_ui(Ui::clear_toast);
         });
     }
 
-    fn pick(&self, page: Page, i: usize) {
-        let cmd = match page {
-            Page::Main | Page::Sites => None,
-            Page::Mode => MODES.get(i).map(|(m, _)| Cmd::SetMode(*m)),
-            Page::Method => i
-                .checked_sub(1)
-                .map_or(Some(StrategyChoice::Auto), |i| {
-                    text::METHODS
-                        .get(i)
-                        .map(|(s, ..)| StrategyChoice::Manual(*s))
-                })
-                .map(Cmd::SetMethod),
-            Page::Dns => self.dns_list.borrow().get(i).cloned().map(Cmd::SetDns),
-        };
-        if let Some(cmd) = cmd {
-            self.send(cmd);
+    fn clear_toast(&self) {
+        self.toast_timer.stop();
+        self.app().set_toast("".into());
+        self.undo.borrow_mut().take();
+    }
+
+    fn undo(&self) {
+        let before = self.undo.borrow_mut().take();
+        self.clear_toast();
+        if let Some(before) = before {
+            *self.sites.borrow_mut() = before;
+            self.sites_edited();
         }
     }
 
     // ---- my sites ----
 
-    /// Returns whether the text was accepted. The card opens, so the user sees what was found.
-    fn add_site(&self, raw: &str) -> bool {
-        let added = sites::add(&mut self.sites.borrow_mut(), raw);
+    /// Returns whether the text was accepted.
+    fn add_site(&self, title: &str, host: &str) -> bool {
+        let added = sites::add(&mut self.sites.borrow_mut(), host);
         match added {
             Ok(i) => {
-                self.open_card.set(Some(i));
+                let name = {
+                    let mut sites = self.sites.borrow_mut();
+                    if !title.trim().is_empty() {
+                        sites[i].set_label(title);
+                    }
+                    sites[i].title().to_owned()
+                };
+                self.search.borrow_mut().clear();
+                self.sites_page.set(i / SITE_ROWS);
                 self.sites_edited();
+                self.toast(&format!("{name} is on the list"), Tone::Good, None);
                 true
             }
             Err(why) => {
-                self.panel.set_site_error(why.into());
+                self.toast(why, Tone::Warning, None);
                 false
             }
         }
     }
 
     fn remove_site(&self, i: usize) {
-        {
-            let mut sites = self.sites.borrow_mut();
-            if i >= sites.len() {
-                return;
-            }
-            sites.remove(i);
+        let before = self.sites.borrow().clone();
+        if i >= before.len() {
+            return;
         }
-        self.open_card.set(match self.open_card.get() {
-            Some(o) if o > i => Some(o - 1),
-            Some(o) if o == i => None,
-            o => o,
-        });
+        let gone = self.sites.borrow_mut().remove(i);
         self.sites_edited();
+        self.toast(&format!("{} removed", gone.title()), Tone::Error, Some(before));
     }
 
-    /// Open a card, or close it when it is the open one.
-    fn open_site(&self, i: usize) {
-        self.open_card
-            .set((self.open_card.get() != Some(i)).then_some(i));
-        self.show_sites();
-    }
-
-    fn switch_address(&self, i: usize, j: usize, on: bool) {
+    fn edit(&self, i: usize, f: impl FnOnce(&mut Site)) {
         if let Some(site) = self.sites.borrow_mut().get_mut(i) {
-            if let Some(a) = site.addresses().get(j) {
-                site.switch(&a.host, on);
-            }
+            f(site);
         }
         self.sites_edited();
+    }
+
+    /// Change the open site, or say why that is not possible.
+    fn try_edit(&self, f: impl FnOnce(&mut Site) -> Result<(), &'static str>) -> bool {
+        let done = {
+            let id = self.selected.borrow();
+            let mut sites = self.sites.borrow_mut();
+            match sites.iter_mut().find(|s| Some(s.id()) == *id) {
+                Some(site) => f(site),
+                None => return false,
+            }
+        };
+        match done {
+            Ok(()) => self.sites_edited(),
+            Err(why) => self.toast(why, Tone::Warning, None),
+        }
+        done.is_ok()
     }
 
     fn sites_edited(&self) {
+        // Going back to the list from before the last removal would lose this change.
+        if self.undo.borrow_mut().take().is_some() {
+            self.app().set_toast_undo(false);
+        }
         self.sites_changed.set(true);
-        self.panel.set_site_error("".into());
         self.show_sites();
     }
 
-    fn show_sites(&self) {
-        let sites = self.sites.borrow();
-        let results = self.results.borrow();
-        let result_index = text::ResultIndex::new(&results);
-        let mut rows = Vec::new();
-        for (i, site) in sites.iter().enumerate() {
-            let open = self.open_card.get() == Some(i);
-            let (state, bad) = result_index.label(site);
-            rows.push(SiteRow {
-                head: true,
-                title: site.name.as_str().into(),
-                detail: text::site_detail(site).into(),
-                state: state.into(),
-                bad,
-                open,
-                site: i as i32,
-                ..SiteRow::default()
-            });
-            let addresses = if open { site.addresses() } else { Vec::new() };
-            rows.extend(addresses.into_iter().enumerate().map(|(j, a)| SiteRow {
-                title: a.host.into(),
-                on: a.on,
-                site: i as i32,
-                address: j as i32,
-                ..SiteRow::default()
-            }));
-        }
-        self.panel.set_site_count(sites.len() as i32);
-        // Rows that stay keep their place, so a click does not lose the keyboard focus.
-        let model = &self.site_rows;
-        while model.row_count() > rows.len() {
-            model.remove(model.row_count() - 1);
-        }
-        for (i, row) in rows.into_iter().enumerate() {
-            match model.row_data(i) {
-                Some(old) if old == row => {}
-                Some(_) => model.set_row_data(i, row),
-                None => model.push(row),
-            }
+    /// Show one site, or the list for `None`.
+    fn open_site(&self, id: Option<SiteId>, direction: i32) {
+        let a = self.app();
+        a.set_editing("".into());
+        a.set_address_edit(false);
+        a.set_removing(false);
+        a.set_adding(false);
+        *self.selected.borrow_mut() = id;
+        self.address_page.set(0);
+        self.slide(direction);
+        self.show_sites();
+    }
+
+    /// The user turns to something else: their changes count from now on.
+    fn leave_sites(&self) {
+        self.send_sites();
+        let a = self.app();
+        a.set_editing("".into());
+        a.set_address_edit(false);
+        a.set_removing(false);
+        a.set_adding(false);
+        if self.selected.borrow_mut().take().is_some() || !self.search.borrow().is_empty() {
+            self.search.borrow_mut().clear();
+            self.show_sites();
         }
     }
 
     fn send_sites(&self) {
-        self.panel.set_site_error("".into());
         if self.sites_changed.replace(false) {
             let sites = self.sites.borrow().clone();
+            self.lists_sent.set(self.lists_sent.get().wrapping_add(1));
             self.send(Cmd::SetSites(sites));
+            self.show_sites();
+        }
+    }
+
+    fn go_sites(&self, page: i32) {
+        let from = self.sites_page.get();
+        self.sites_page.set(page.max(0) as usize);
+        self.show_sites();
+        let a = self.app();
+        a.set_sites_direction((self.sites_page.get() as i32 - from as i32).signum());
+        if self.sites_page.get() != from {
+            a.set_sites_serial(a.get_sites_serial().wrapping_add(1));
+        }
+    }
+
+    fn go_addresses(&self, page: i32) {
+        let from = self.address_page.get();
+        self.address_page.set(page.max(0) as usize);
+        self.app().set_editing("".into());
+        self.show_sites();
+        let a = self.app();
+        a.set_addresses_direction((self.address_page.get() as i32 - from as i32).signum());
+        if self.address_page.get() != from {
+            a.set_addresses_serial(a.get_addresses_serial().wrapping_add(1));
+        }
+    }
+
+    fn show_sites(&self) {
+        let a = self.app();
+        let view = self.view.borrow();
+        let none: Vec<SiteResult> = Vec::new();
+        let results = view.as_ref().map_or(&none, |v| &v.results);
+        let index = text::ResultIndex::new(results);
+        let sites = self.sites.borrow();
+        let row = |i: usize, site: &Site| {
+            let (letter, category) = face_of(site);
+            let (status, tone) = index.label(site);
+            SiteRow {
+                index: i as i32,
+                title: site.title().into(),
+                letter,
+                category,
+                review: site.discovery_candidates().len() as i32,
+                addresses: site.addresses().len().to_string().into(),
+                status: status.into(),
+                tone: tone.into(),
+                on: site.enabled(),
+            }
+        };
+
+        let query = self.search.borrow();
+        let hits: Vec<(usize, &Site)> = sites.iter().enumerate().filter(|(_, s)| s.matches(&query)).collect();
+        let last = pages(hits.len(), SITE_ROWS) - 1;
+        self.sites_page.set(self.sites_page.get().min(last));
+        let page = self.sites_page.get();
+        sync(
+            &self.site_rows,
+            hits.iter().skip(page * SITE_ROWS).take(SITE_ROWS).map(|(i, s)| row(*i, s)).collect(),
+        );
+        a.set_sites_page(page as i32);
+        a.set_sites_pages(last as i32 + 1);
+        a.set_searching(!query.trim().is_empty());
+        let enabled = sites.iter().filter(|s| s.enabled()).count();
+        let count = if sites.len() == 1 { "1 site".to_owned() } else { format!("{} sites", sites.len()) };
+        a.set_sites_summary(format!("{count} · {enabled} enabled").into());
+        let connected = view.as_ref().is_some_and(|v| matches!(v.phase, Phase::On(_)));
+        a.set_sites_note(
+            if self.sites_changed.get() && connected {
+                "Your changes apply when you leave this page."
+            } else {
+                "Catalogue updates keep your switches and your own addresses."
+            }
+            .into(),
+        );
+
+        let id = self.selected.borrow().clone();
+        let open = id.and_then(|id| sites.iter().enumerate().find(|(_, s)| s.id() == id));
+        a.set_detail(open.is_some());
+        let Some((i, site)) = open else {
+            return;
+        };
+        let mut all = site.addresses();
+        // The user's own first: a few among dozens of the catalogue.
+        all.sort_by_key(|a| a.source == sites::AddressSource::Catalogue);
+        let rows = if site.discovery_candidates().is_empty() { ADDRESS_ROWS } else { ADDRESS_ROWS_REVIEW };
+        a.set_address_rows(rows as i32 / 2);
+        a.set_removed_count(site.removed_count() as i32);
+        a.set_added_count(all.iter().filter(|a| a.source != sites::AddressSource::Catalogue).count() as i32);
+        let last = pages(all.len(), rows) - 1;
+        self.address_page.set(self.address_page.get().min(last));
+        let page = self.address_page.get();
+        let on = all.iter().filter(|a| a.on).count();
+        let shown = row(i, site);
+        a.set_site_summary(format!("{on}/{} addresses active · {}", all.len(), shown.status).into());
+        a.set_site(shown);
+        a.set_addresses_page(page as i32);
+        a.set_addresses_pages(last as i32 + 1);
+        sync(
+            &self.address_rows,
+            all.into_iter()
+                .skip(page * rows)
+                .take(rows)
+                .map(|x| AddressRow {
+                    kind: match x.source {
+                        sites::AddressSource::Catalogue => "Catalogue",
+                        sites::AddressSource::Custom => "Custom",
+                        sites::AddressSource::Discovered => "Discovered",
+                    }
+                    .into(),
+                    custom: x.source != sites::AddressSource::Catalogue,
+                    editable: x.editable(),
+                    removable: x.removable,
+                    on: x.on,
+                    host: x.host.into(),
+                })
+                .collect(),
+        );
+        let found = site.discovery_candidates();
+        a.set_candidate_count(found.len() as i32);
+        a.set_candidates(strings(found.iter().take(CANDIDATES).map(|c| c.host.as_str())));
+        a.set_discovering(view.as_ref().is_some_and(|v| v.discovering.as_ref() == Some(&site.id())));
+    }
+
+    // ---- updates ----
+
+    /// Ask GitHub when that is wanted and the last answer is old. Failures are tried again later.
+    fn look_for_update(&self) {
+        let wanted = self.view.borrow().as_ref().is_some_and(|v| v.preferences.auto_check_updates);
+        let fresh = self.update_checked.get().is_some_and(|t| t.elapsed() < UPDATE_AGE);
+        if !wanted || fresh || self.update_asking.get() {
+            return;
+        }
+        let check = Arc::clone(&self.check_update);
+        let started = std::thread::Builder::new()
+            .name("karasu-update".into())
+            .spawn(move || {
+                let found = check();
+                let _ = slint::invoke_from_event_loop(move || with_ui(|ui| ui.update_answer(found)));
+            });
+        self.update_asking.set(started.is_ok());
+    }
+
+    fn update_answer(&self, found: Result<Option<String>>) {
+        self.update_asking.set(false);
+        match found {
+            Ok(version) => {
+                self.update_checked.set(Some(Instant::now()));
+                let wanted = self.view.borrow().as_ref().is_some_and(|v| v.preferences.auto_check_updates);
+                self.app().set_update(version.filter(|_| wanted).unwrap_or_default().into());
+            }
+            Err(e) => tracing::debug!("no answer about updates: {e:#}"),
+        }
+        self.show_update();
+    }
+
+    fn show_update(&self) {
+        let a = self.app();
+        let version = a.get_update();
+        a.set_update_strip(!version.is_empty() && !self.update_hidden.get());
+        a.set_update_detail(
+            if !version.is_empty() {
+                format!("v{version} is available")
+            } else if self.update_checked.get().is_some() {
+                format!("Up to date · v{}", env!("CARGO_PKG_VERSION"))
+            } else {
+                format!("v{}", env!("CARGO_PKG_VERSION"))
+            }
+            .into(),
+        );
+        if a.get_open() {
+            self.place();
         }
     }
 
@@ -550,7 +1264,8 @@ impl Ui {
         tracing::info!("exit requested");
         self.close();
         self.tray.set_status("Exiting".into());
-        self.tray.set_can_toggle(false);
+        self.tray.set_can_act(false);
+        self.tray.set_can_test(false);
         self.exit_timer
             .start(slint::TimerMode::SingleShot, EXIT_LIMIT, || {
                 tracing::error!("the engine did not stop in time; leaving anyway");
@@ -575,133 +1290,425 @@ impl Ui {
             Event::Stopped | Event::Crashed => {
                 let _ = slint::quit_event_loop();
             }
-            Event::Changed(view) if !exiting => self.show(view),
+            Event::Changed(view) if !exiting => self.show(*view),
             Event::Report(path) if !exiting => win::reveal(&path),
             Event::Changed(_) | Event::Report(_) => {}
         }
     }
 
     fn show(&self, v: View) {
-        let h = text::headline(&v);
-        let tone = match h.tone {
-            text::Tone::Off => Tone::Off,
-            text::Tone::Busy => Tone::Busy,
-            text::Tone::Good => Tone::Good,
-            text::Tone::Warning => Tone::Warning,
-            text::Tone::Error => Tone::Error,
-        };
-        let blocked = matches!(v.phase, Phase::Stopping { .. } | Phase::Diag { .. });
-        let on = matches!(v.phase, Phase::On(_) | Phase::Stopping { .. });
-        let p = &self.panel;
-        p.set_tone(tone);
-        p.set_headline(h.title.into());
-        p.set_detail(h.detail.into());
-        p.set_note(v.note.as_ref().map(text::note).unwrap_or_default().into());
-        p.set_is_on(on);
-        p.set_can_act(!blocked);
+        let first = self.view.borrow().is_none();
+        if self.theme.replace(v.preferences.theme) != v.preferences.theme || first {
+            self.apply_theme();
+        }
+        let news = self
+            .view
+            .borrow()
+            .as_ref()
+            .is_some_and(|old| old.note_count != v.note_count);
+        // During a test the worker still shows the list from before it.
+        if !self.sites_changed.get() && v.lists_taken == self.lists_sent.get() {
+            self.sites.borrow_mut().clone_from(&v.sites);
+        }
+        self.show_face(&text::face(&v));
+        self.show_connection(&v);
+        self.show_network(&v);
+        self.show_test(&v);
+        let note = v.note.clone().filter(|_| news);
+        *self.view.borrow_mut() = Some(v);
+        self.show_sites();
+        if first {
+            self.show_update();
+            self.update_timer
+                .start(slint::TimerMode::SingleShot, self.first_check, || {
+                    with_ui(|ui| {
+                        ui.look_for_update();
+                        ui.update_timer.start(slint::TimerMode::Repeated, UPDATE_POLL, || {
+                            with_ui(Ui::look_for_update);
+                        });
+                    });
+                });
+        }
+        if let Some(note) = note {
+            let tone = text::note_tone(&note);
+            if self.app().get_open() {
+                self.toast(&text::note(&note), tone.into(), None);
+            } else if tone == text::Tone::Error {
+                self.missed.set(Some(text::note(&note)));
+            }
+        }
+    }
+
+    /// The state of the connection, on the panel, in the tray and in its menu.
+    fn show_face(&self, f: &text::Face) {
+        for a in [self.app(), self.menu.global::<App>()] {
+            a.set_tone(f.tone.into());
+            a.set_title(f.title.into());
+            a.set_subtitle(f.subtitle.as_str().into());
+            a.set_status(f.status.as_str().into());
+            a.set_action(f.action.into());
+            a.set_action_text(f.action_text.into());
+            a.set_action_primary(f.primary);
+            a.set_calm_ring(f.calm);
+            a.set_jump(match f.jump {
+                text::Jump::None => Jump::None,
+                text::Jump::Inspect(_) => Jump::Inspect,
+                text::Jump::Test => Jump::Test,
+                text::Jump::Sites => Jump::Sites,
+            });
+        }
+        self.tray.set_status(f.title.into());
+        self.tray.set_tone(f.tone.into());
+        self.tray.set_action_text(f.action_text.into());
+        self.tray.set_can_act(f.action != text::Action::None);
+    }
+
+    fn show_connection(&self, v: &View) {
+        let a = self.app();
+        let testing = matches!(v.phase, Phase::Testing(_));
+        let reporting = matches!(v.phase, Phase::Diag { .. });
+        let leaving = v.phase == Phase::Stopping { restart: false };
+        a.set_busy(testing || reporting || leaving
+            || matches!(v.phase, Phase::Stopping { .. }
+                | Phase::On(State::Starting | State::Searching | State::Reconnecting)));
+        a.set_testing(testing);
+        a.set_reporting(reporting);
+        let free = !(testing || reporting || leaving);
+        a.set_can_change(free);
+        self.menu.set_can_test(free);
+        self.tray.set_can_test(free);
+        a.set_can_give_up(matches!(v.phase, Phase::On(State::Failed(_))));
         // Also when a site stayed closed: until a day has passed the app does not look again.
         let closed = v
             .results
             .iter()
             .any(|r| matches!(r.state, SiteState::NotOpened | SiteState::Partial));
-        p.set_can_retry(match v.phase {
-            Phase::On(State::NoneWorks | State::Failed(_)) => true,
-            Phase::On(State::Active) => closed && v.method == StrategyChoice::Auto,
+        a.set_can_retry(match v.phase {
+            Phase::On(State::NoneWorks) => true,
+            Phase::On(State::Active) => closed && v.network.strategy == StrategyChoice::Auto,
             _ => false,
         });
-        p.set_diagnosing(matches!(v.phase, Phase::Diag { .. }));
-        if let Phase::Diag { step, total } = v.phase {
-            p.set_progress(step as f32 / total as f32);
-        }
-        p.set_mode(text::mode_name(v.mode).into());
-        p.set_method(text::method_name(v.method).into());
-        p.set_dns(text::dns_name(&v.dns).into());
-        p.set_dns_warning(if v.dns_down {
-            "Secure DNS unavailable".into()
-        } else {
-            "".into()
-        });
-        p.set_autostart(v.autostart);
-        let mut news = *self.results.borrow() != v.results;
-        *self.results.borrow_mut() = v.results;
-        if !self.sites_changed.get() && *self.sites.borrow() != v.sites {
-            *self.sites.borrow_mut() = v.sites;
-            news = true;
-        }
-        if news {
-            self.show_sites();
-        }
-        self.tray.set_status(h.title.into());
-        self.tray.set_tone(tone);
-        self.tray.set_is_on(on);
-        self.tray.set_can_toggle(!blocked);
+        a.set_autostart(v.autostart);
+        a.set_check_updates(v.preferences.auto_check_updates);
 
-        let choices = (v.mode, v.method, v.dns);
-        if self.choices.borrow().as_ref() != Some(&choices) {
-            self.fill_lists(&choices);
-            *self.choices.borrow_mut() = Some(choices);
+        let t = text::tally(v);
+        let judged = t.total > 0 && t.unchecked < t.total;
+        let enabled = v.sites.iter().filter(|s| s.enabled()).count();
+        a.set_sites_value(if judged {
+            format!("{} / {} OK", t.open, t.total)
+        } else if v.sites.is_empty() {
+            "None".to_owned()
+        } else {
+            format!("{enabled} on")
+        }
+        .into());
+        a.set_sites_tone(match judged {
+            true if t.closed.is_empty() => Tone::Good,
+            true => Tone::Warning,
+            false => Tone::Off,
+        });
+        self.menu.set_profile(v.active_profile.as_str().into());
+        let mut parts = Vec::new();
+        if judged {
+            parts.push(format!("{}/{} sites", t.open, t.total));
+        }
+        if let monitor::PacketActivity::Dpi(s) = v.runtime.packets {
+            parts.push(text::strategy_name(s).to_owned());
+        }
+        if let monitor::DnsActivity::Ready { latency_ms, .. } = v.runtime.dns {
+            parts.push(format!("{latency_ms} ms"));
+        }
+        self.menu.set_summary(if parts.is_empty() {
+            text::face(v).status.into()
+        } else {
+            parts.join(" · ").into()
+        });
+    }
+
+    fn show_network(&self, v: &View) {
+        let a = self.app();
+        a.set_general(v.network.mode == Mode::General);
+        a.set_quic(v.network.quic_block);
+        a.set_udp(v.network.udp_fake);
+
+        let (detail, note, tone) = text::method_state(v);
+        a.set_method_value(text::method_name(v.network.strategy).into());
+        a.set_method_detail(detail.into());
+        a.set_method_note(note.into());
+        a.set_method_tone(tone.into());
+        a.set_method(match v.network.strategy {
+            StrategyChoice::Auto => 0,
+            StrategyChoice::Manual(s) => text::METHODS
+                .iter()
+                .position(|(id, ..)| *id == s)
+                .map_or(-1, |i| i as i32 + 1),
+        });
+
+        let (detail, tone) = text::dns_state(v);
+        a.set_dns_value(text::dns_name(&v.network.dns).into());
+        a.set_dns_detail(detail.into());
+        a.set_dns_tone(tone.into());
+        let custom = matches!(v.network.dns, DnsChoice::Custom(_));
+        let row = DNS_ROWS
+            .iter()
+            .position(|d| *d == v.network.dns || custom && matches!(d, DnsChoice::Custom(_)));
+        a.set_dns(row.map_or(-1, |i| i as i32));
+        let changed = self.view.borrow().as_ref().is_none_or(|old| old.network.dns != v.network.dns);
+        if changed {
+            a.set_custom_dns_open(custom);
+        }
+        // Only a new address: the user may be typing.
+        let known = v.custom_dns.as_deref().unwrap_or_default();
+        if a.get_custom_dns() != known {
+            a.set_custom_dns(known.into());
+        }
+
+        a.set_profiles(strings(v.profiles.iter().map(String::as_str)));
+        a.set_profile(v.profiles.iter().position(|p| *p == v.active_profile).map_or(-1, |i| i as i32));
+        a.set_profile_name(v.active_profile.as_str().into());
+        a.set_profile_changed(v.profile_changed);
+        a.set_profile_fixed(v.active_profile == DEFAULT_PROFILE);
+        a.set_auto_profile(v.auto_profile);
+        let network = v.link.map_or("", text::link_name);
+        a.set_network_name(network.into());
+        a.set_profile_detail(if v.profile_changed {
+            "Edited · Save it under Manage".to_owned()
+        } else if !v.auto_profile {
+            "Chosen by hand".to_owned()
+        } else if network.is_empty() {
+            "Follows the network".to_owned()
+        } else {
+            format!("Follows the network · {network}")
+        }
+        .into());
+
+        let isp = text::isp_index(&v.network.isp);
+        let mut names: Vec<&str> = text::ISPS.iter().map(|(name, _)| *name).collect();
+        // One the list does not offer keeps its own row.
+        if let (None, IspChoice::Manual(name)) = (isp, &v.network.isp) {
+            names.push(name);
+        }
+        let isp = isp.unwrap_or(text::ISPS.len());
+        a.set_isp(isp as i32);
+        a.set_isp_name(names[isp].into());
+        a.set_isps(strings(names));
+    }
+
+    // ---- connection test ----
+
+    fn go_test(&self, page: i32) {
+        let from = self.test_page.get();
+        self.test_page.set(page.max(0) as usize);
+        let view = self.view.borrow();
+        if let Some(v) = view.as_ref() {
+            self.show_test(v);
+        }
+        let a = self.app();
+        a.set_test_direction((self.test_page.get() as i32 - from as i32).signum());
+        if self.test_page.get() != from {
+            a.set_test_serial(a.get_test_serial().wrapping_add(1));
         }
     }
 
-    fn fill_lists(&self, (mode, method, dns): &(Mode, StrategyChoice, DnsChoice)) {
-        fn row(title: &str, detail: &str, selected: bool) -> Choice {
-            Choice {
-                title: title.into(),
-                detail: detail.into(),
-                selected,
+    fn show_test(&self, v: &View) {
+        let a = self.app();
+        let c = v.comparison.as_deref();
+        let running = match v.phase {
+            Phase::Testing(stage) => Some(stage),
+            _ => None,
+        };
+        a.set_test_subtitle(match running {
+            Some(s) => format!("Running stage {}/3: {}…", s.index() + 1, s.name()),
+            None => match v.phase {
+                Phase::Diag { step, total } => format!("Creating the full report, step {step} of {total}…"),
+                _ => "Compare Pass-through, DNS only and DNS + DPI".to_owned(),
+            },
+        }
+        .into());
+        let best = c.filter(|_| running.is_none()).and_then(best_stage);
+        let cards = Stage::ALL.map(|s| stage_card(s, c, running, best));
+        a.set_stages(ModelRc::new(VecModel::from_iter(cards)));
+
+        let count = c.map_or(0, |c| c.sites.len());
+        let last = pages(count, TEST_ROWS) - 1;
+        self.test_page.set(self.test_page.get().min(last));
+        let page = self.test_page.get();
+        a.set_test_page(page as i32);
+        a.set_test_pages(last as i32 + 1);
+        let rows = c.into_iter().flat_map(|c| {
+            (page * TEST_ROWS..count.min((page + 1) * TEST_ROWS)).map(|i| TestRow {
+                site: v
+                    .sites
+                    .iter()
+                    .find(|s| s.id() == c.sites[i].id)
+                    .map_or(c.sites[i].name.as_str(), Site::title)
+                    .into(),
+                cells: ModelRc::new(VecModel::from_iter(Stage::ALL.map(|s| test_cell(c, s, i)))),
+            })
+        });
+        a.set_test_rows(ModelRc::new(VecModel::from_iter(rows)));
+
+        let (health, word, tone) = health(v);
+        a.set_health(health.into());
+        a.set_health_word(word.into());
+        a.set_health_tone(tone);
+        a.set_test_note(test_note(v).into());
+
+        let (value, detail, tone) = match (running, c) {
+            (Some(s), _) => ("Testing…".to_owned(), format!("Stage {} of 3", s.index() + 1), Tone::Busy),
+            (None, Some(c)) if c.engine_error.is_some() => (error_name(c.engine_error.as_deref()), "3-stage compare".to_owned(), Tone::Error),
+            (None, Some(c)) => {
+                let last = c.stages.iter().rev().find_map(StageResult::summary);
+                let (open, all, ms) = last.unwrap_or((0, 0, None));
+                (
+                    ms.map_or_else(|| format!("{open} / {all}"), |ms| format!("{open} / {all} · {ms} ms")),
+                    "3-stage compare".to_owned(),
+                    if open == all { Tone::Good } else { Tone::Warning },
+                )
             }
-        }
-        fn model(rows: impl IntoIterator<Item = Choice>) -> ModelRc<Choice> {
-            ModelRc::new(VecModel::from_iter(rows))
-        }
-        let modes = MODES.map(|(m, detail)| row(text::mode_name(m), detail, m == *mode));
-        self.panel.set_modes(model(modes));
-
-        let auto = row(
-            "Auto",
-            "Finds the one that works on your network (recommended)",
-            *method == StrategyChoice::Auto,
-        );
-        let manual = text::METHODS
-            .iter()
-            .map(|(s, name, detail)| row(name, detail, *method == StrategyChoice::Manual(*s)));
-        self.panel
-            .set_methods(model(std::iter::once(auto).chain(manual)));
-
-        let mut list = vec![
-            (DnsChoice::Cloudflare, "Encrypted, 1.1.1.1"),
-            (DnsChoice::Google, "Encrypted, 8.8.8.8"),
-            (DnsChoice::Quad9, "Encrypted, 9.9.9.9"),
-            (
-                DnsChoice::Off,
-                "Uses your internet provider's DNS. Blocked sites may not open.",
-            ),
-        ];
-        // A custom server can only be set in the config file for now. It stays in the list until
-        // the app restarts, so picking another one can be undone.
-        let custom = std::iter::once(dns)
-            .chain(self.dns_list.borrow().iter())
-            .find(|d| matches!(d, DnsChoice::Custom(_)))
-            .cloned();
-        if let Some(c) = custom {
-            list.push((c, "The server from your config file"));
-        }
-        let rows = list
-            .iter()
-            .map(|(d, detail)| row(text::dns_name(d), detail, d == dns));
-        self.panel.set_dnses(model(rows));
-        *self.dns_list.borrow_mut() = list.into_iter().map(|(d, _)| d).collect();
+            (None, None) => match &v.phase {
+                Phase::On(State::Failed(m)) => (error_name(Some(m)), "3-stage compare".to_owned(), Tone::Error),
+                _ => ("Not run yet".to_owned(), "3-stage compare".to_owned(), Tone::Off),
+            },
+        };
+        a.set_test_value(value.into());
+        a.set_test_detail(detail.into());
+        a.set_test_tone(tone);
     }
 }
 
-/// The rows of the Mode list.
-const MODES: [(Mode, &str); 2] = [
-    (
-        Mode::Targeted,
-        "Only the sites under My sites. Everything else is left alone.",
-    ),
-    (
-        Mode::General,
-        "Every site. VPNs and tunnels that only use QUIC (Hysteria2, TUIC, MASQUE) stop working in this mode.",
-    ),
-];
+/// "Error 1275"
+fn error_name(message: Option<&str>) -> String {
+    message
+        .and_then(text::win32_code)
+        .map_or_else(|| "Engine error".to_owned(), |c| format!("Error {c}"))
+}
+
+/// The stage that opened most; of equals the later one.
+fn best_stage(c: &Comparison) -> Option<Stage> {
+    if c.engine_error.is_some() {
+        return None;
+    }
+    Stage::ALL
+        .into_iter()
+        .filter_map(|s| c.stage(s).summary().map(|(open, ..)| (open, s)))
+        .filter(|(open, _)| *open > 0)
+        .max_by_key(|(open, s)| (*open, s.index()))
+        .map(|(_, s)| s)
+}
+
+fn stage_card(s: Stage, c: Option<&Comparison>, running: Option<Stage>, best: Option<Stage>) -> StageCard {
+    let no_dns = c.is_some_and(|c| {
+        matches!(c.dns, compare::DnsOutcome::Off | compare::DnsOutcome::Failed)
+    });
+    let (metric, detail) = if running == Some(s) {
+        ("Testing…".to_owned(), "Probing…".to_owned())
+    } else {
+        match c.map(|c| c.stage(s)) {
+            None | Some(StageResult::Pending) => ("–".to_owned(), "Not run yet".to_owned()),
+            Some(StageResult::Skipped(why)) => (
+                "–".to_owned(),
+                match why {
+                    Skip::DnsOff => "Secure DNS is off",
+                    Skip::DnsUnavailable => "DNS did not answer",
+                    Skip::NoMethodNeeded => "No method needed",
+                    Skip::NoNetwork => "No network",
+                    Skip::NoMethodFound => "No method worked",
+                    Skip::Engine => "Engine error",
+                }
+                .to_owned(),
+            ),
+            Some(r) => {
+                let (open, all, ms) = r.summary().unwrap_or_default();
+                (
+                    format!("{open} / {all}"),
+                    match ms {
+                        _ if !r.network_ok() => "No network".to_owned(),
+                        Some(ms) => format!("Avg {ms} ms"),
+                        None => "No site opened".to_owned(),
+                    },
+                )
+            }
+        }
+    };
+    StageCard {
+        name: if s == Stage::DnsDpi && no_dns { "DPI only" } else { s.name() }.into(),
+        metric: metric.into(),
+        detail: detail.into(),
+        running: running == Some(s),
+        best: best == Some(s),
+    }
+}
+
+fn test_cell(c: &Comparison, s: Stage, site: usize) -> TestCell {
+    let (text, tone) = match c.stage(s) {
+        StageResult::Measured { sites, .. } => match sites.get(site) {
+            Some(Verdict::Open { ms }) => (format!("{ms} ms"), Tone::Good),
+            Some(Verdict::Blocked) if s == Stage::DnsDpi => ("Blocked".to_owned(), Tone::Warning),
+            Some(Verdict::Blocked) => ("Blocked".to_owned(), Tone::Off),
+            _ => ("No answer".to_owned(), Tone::Off),
+        },
+        _ => ("–".to_owned(), Tone::Off),
+    };
+    TestCell { text: text.into(), tone }
+}
+
+/// The driver and engine apart from the sites: what is known, one word and its colour.
+fn health(v: &View) -> (String, &'static str, Tone) {
+    if matches!(v.phase, Phase::Testing(_) | Phase::Diag { .. }) {
+        return ("WinDivert 2.2 · Being tested".to_owned(), "Testing…", Tone::Busy);
+    }
+    let failed = match &v.phase {
+        Phase::On(State::Failed(m)) => Some(m.as_str()),
+        Phase::On(_) => None,
+        _ => v.comparison.as_ref().and_then(|c| c.engine_error.as_deref()),
+    };
+    if let Some(m) = failed {
+        let what = text::win32_code(m).map_or_else(|| "stopped with an error".to_owned(), |c| format!("blocked (code {c})"));
+        return (format!("WinDivert 2.2 {what}"), "Error", Tone::Error);
+    }
+    match (v.runtime.packets, &v.comparison) {
+        (monitor::PacketActivity::Dpi(s), _) => {
+            (format!("WinDivert 2.2 · Active · {}", text::strategy_name(s)), "Healthy", Tone::Good)
+        }
+        (monitor::PacketActivity::PassThrough, _) => {
+            ("WinDivert 2.2 · Running · Pass-through".to_owned(), "Healthy", Tone::Good)
+        }
+        (_, Some(c)) if c.stages[2] != StageResult::Pending => {
+            ("WinDivert 2.2 · Worked in the last test".to_owned(), "Healthy", Tone::Good)
+        }
+        _ => ("WinDivert 2.2 · Not running".to_owned(), "Not checked", Tone::Off),
+    }
+}
+
+fn test_note(v: &View) -> String {
+    let c = v.comparison.as_deref();
+    let failed = match &v.phase {
+        Phase::On(State::Failed(m)) => Some(m.as_str()),
+        _ => c.and_then(|c| c.engine_error.as_deref()),
+    };
+    if let Some(m) = failed {
+        return text::explain_failure(m);
+    }
+    let Some(c) = c else {
+        return "The summary numbers your own sites instead of naming them.".to_owned();
+    };
+    if c.method_breaks_a_control() {
+        "An ordinary site stopped answering with this method.".to_owned()
+    } else if c.stages.iter().any(|s| matches!(s, StageResult::Measured { .. }) && !s.network_ok()) {
+        "No control host answered, so the sites have no verdict.".to_owned()
+    } else if c.left_out > 0 {
+        format!("The first {} sites were measured; {} were left out.", c.sites.len(), c.left_out)
+    } else {
+        "The summary numbers your own sites instead of naming them.".to_owned()
+    }
+}
+
+fn with_hwnd(window: &slint::Window, f: impl FnOnce(*mut std::ffi::c_void)) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    window.with_winit_window(|w| {
+        if let Ok(RawWindowHandle::Win32(h)) = w.window_handle().map(|h| h.as_raw()) {
+            f(h.hwnd.get() as *mut std::ffi::c_void);
+        }
+    });
+}

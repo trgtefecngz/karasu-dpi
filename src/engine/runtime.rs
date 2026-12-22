@@ -6,7 +6,7 @@ use super::plan::{Outcome, Prepared, Processor};
 use super::stats::{Stats, StatsSnapshot};
 use super::targets::TargetIps;
 use super::udp::{HopTable, UdpEngine};
-use super::EngineOptions;
+use super::{EngineOptions, StrategyId};
 use crate::config::DnsChoice;
 use crate::dns::breaker::FailoverResolver;
 use crate::dns::intercept::{DnsInterceptor, DnsStats};
@@ -260,7 +260,21 @@ impl Engine {
     /// Extract/load the driver, open the WinDivert handle and start the packet loop.
     /// Requires administrator rights.
     pub fn start(opts: EngineOptions) -> Result<Engine> {
+        Self::start_inner(opts, None)
+    }
+
+    pub fn start_cancellable(opts: EngineOptions, cancel: &AtomicBool) -> Result<Engine> {
+        Self::start_inner(opts, Some(cancel))
+    }
+
+    fn start_inner(opts: EngineOptions, cancel: Option<&AtomicBool>) -> Result<Engine> {
         driver::ensure_extracted().context("prepare WinDivert driver")?;
+        // Check the resolver before opening interception handles. Ordinary traffic is
+        // unaffected while the startup probe runs, even if all resolvers time out.
+        let resolver = prepare_dns(&opts, cancel);
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
+            anyhow::bail!("engine startup cancelled");
+        }
         let filter = divert_filter(opts.mode);
         tracing::debug!("divert filter: {filter}");
         let handle = RawHandle::open(&filter, 0)
@@ -286,7 +300,7 @@ impl Engine {
                     opts.mode
                 );
                 let warm_stop = Arc::new(AtomicBool::new(false));
-                let dns = start_dns(&opts, &shared.target_ips, &warm_stop);
+                let dns = start_dns(resolver, &opts, &shared.target_ips, &warm_stop);
                 let (udp, udp_failed_at) = open_udp(&opts, &shared);
                 Ok(Engine {
                     shared,
@@ -386,11 +400,39 @@ impl Engine {
         self.dns.as_ref().map(DnsInterceptor::stats)
     }
 
+    /// The currently installed packet strategy; `None` means packet pass-through.
+    pub fn packet_strategy(&self) -> Option<StrategyId> {
+        let opts = self.shared.opts.read().unwrap_or_else(PoisonError::into_inner);
+        (!opts.paused).then_some(opts.strategy)
+    }
+
+    pub fn packet_loop_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
+    pub fn dns_loop_running(&self) -> bool {
+        self.dns.as_ref().is_some_and(DnsInterceptor::is_running)
+    }
+
+    pub fn poll_dns(&self) {
+        if let Some(dns) = &self.dns {
+            dns.poll_resolver();
+        }
+    }
+
+    /// The resolver changed or recovered; remove stale Windows DNS answers before rechecking.
+    pub fn refresh_dns_targets(&self, targets: &[String]) {
+        if self.dns.is_some() {
+            let _ = crate::dns::flush_resolver_cache();
+            warm_targets(targets, &self.warm_stop);
+        }
+    }
+
     /// False once the loop thread has exited (stopped, or gave up after repeated errors), or
     /// when the DNS interceptor was started and its thread has died: that is engine death too
     /// (the supervisor restarts the whole engine, which restarts DNS).
     pub fn is_running(&self) -> bool {
-        let loop_alive = self.thread.as_ref().is_some_and(|t| !t.is_finished());
+        let loop_alive = self.packet_loop_running();
         engine_alive(
             loop_alive,
             self.dns.as_ref().map(DnsInterceptor::is_running),
@@ -702,14 +744,10 @@ fn warm_loop(names: &[String], stop: &AtomicBool, mut resolve: impl FnMut(&str))
     done
 }
 
-/// Start the DNS interceptor when `opts.dns` asks for it. A failure is logged and the engine
-/// runs without it (DPI bypass still works; DNS stays untouched).
-fn start_dns(
-    opts: &EngineOptions,
-    target_ips: &TargetIps,
-    warm_stop: &Arc<AtomicBool>,
-) -> Option<DnsInterceptor> {
-    if opts.dns == DnsChoice::Off {
+/// Prepare and check the resolver before opening interception handles. If construction fails,
+/// the engine can still run with DNS untouched.
+fn prepare_dns(opts: &EngineOptions, cancel: Option<&AtomicBool>) -> Option<FailoverResolver> {
+    if opts.dns == DnsChoice::Off || cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) {
         return None;
     }
     let client = match FailoverResolver::from_choice(&opts.dns) {
@@ -719,6 +757,18 @@ fn start_dns(
             return None;
         }
     };
+    if cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst)) { return None; }
+    client.prepare(opts.dns == DnsChoice::Auto, opts.dns_preferred, cancel);
+    Some(client)
+}
+
+fn start_dns(
+    client: Option<FailoverResolver>,
+    opts: &EngineOptions,
+    target_ips: &TargetIps,
+    warm_stop: &Arc<AtomicBool>,
+) -> Option<DnsInterceptor> {
+    let client = client?;
     match DnsInterceptor::start(client, opts.targets.clone(), target_ips.clone()) {
         Ok(d) => {
             warm_targets(&opts.targets, warm_stop);

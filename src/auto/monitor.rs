@@ -21,7 +21,8 @@
 //! | `Failed`                           | try again by itself every 10 minutes (or at once on "try again") |
 //! | network id changed                 | re-detect the ISP, reselect, backoff and cooldown reset   |
 //! | user pressed "try again"           | reselect (manual: check), backoff reset                   |
-//! | `Offline`                          | probe control hosts in pass-through; when one answers, reselect |
+//! | `Offline`                          | engine and DNS stopped; only an explicit new connection restarts |
+//! | idle connectivity check (60 s)     | check only control hosts; failed check triggers a new selection |
 //! | `NoneWorks` (auto)                 | reselect only when the backoff has run out (or the engine was restarted) |
 //! | Partial selection                  | fresh search after 24 hours |
 //! | other trigger (see [`trigger`])    | one confirming check; `Works` changes nothing, `Blocked` or `Broken` reselects |
@@ -33,12 +34,13 @@
 //!
 //! The check has no baseline, so a control that fails is reported
 //! as `Broken` (never `Offline`) and leads to a reselect; the baseline step of the selection
-//! (engine paused) then finds out whether the network is down and ends in `Offline`. That keeps
-//! one code path for "is it the network or my strategy?". The control is fine when any one of
-//! the configured control hosts answers.
+//! (engine paused) can discover that no control answers. Before declaring Internet loss, the
+//! supervisor stops the engine and DNS and repeats control checks, with independent TCP checks
+//! to fixed IPs if DNS or the control hosts fail. One reachable control or a working IP connection
+//! prevents a false offline state.
 //!
-//! Auto rests in packet pass-through, with DNS interception retained, in NotBlocked, NoneWorks
-//! and Offline. Manual mode leaves the user’s configured strategy active.
+//! Auto rests in packet pass-through, with DNS interception retained, in NotBlocked and NoneWorks.
+//! Confirmed Internet loss stops both Auto and manual engines.
 //!
 //! # Symptoms
 //!
@@ -60,12 +62,14 @@
 //!
 //! Probes run in bounded batches, so duration grows with the access list. The budget helpers
 //! estimate a short-list recovery using a single parallel batch per round. The supervisor
-//! caps each individual probe at [`PROBE_TIMEOUT`] to keep these rounds responsive.
+//! caps each individual probe at [`PROBE_TIMEOUT`] to keep these rounds responsive. Network
+//! changes additionally reopen the engine when Secure DNS is enabled to verify the new network.
+//! The selection budget figures exclude engine shutdown, startup and DNS readiness checks.
 //!
 //! # Checks are rate-limited by construction
 //!
 //! Everything runs on one thread, so two checks never run in parallel (each probe may hold a DNS
-//! thread until the OS resolver gives up). At most one check happens per tick (15 s), a selection
+//! thread until the OS resolver gives up). At most one trigger is handled per tick (15 s), a selection
 //! that ends in `NoneWorks` backs off 1, 2, 5, 10 minutes, and symptom triggers have a cooldown.
 //!
 //! # Stop
@@ -81,8 +85,8 @@ use crate::auto::select::{
     self, watched, Ask, EngineControl, SelectOutcome, Selection, SiteResult, SiteState,
 };
 use crate::cli::ProbeResult;
-use crate::config::{Config, DnsChoice, IspChoice, Mode, StrategyChoice};
-use crate::dns::intercept::DnsStats;
+use crate::config::{Config, DnsChoice, DnsProvider, IspChoice, Mode, StrategyChoice};
+use crate::dns::intercept::{DnsStats, ResolverReadiness};
 use crate::engine::{Engine, EngineOptions, StatsSnapshot, StrategyId};
 use crate::net::isp::{self, IspInfo};
 use crate::net::netid::{self, NetId, NetIdKind};
@@ -99,6 +103,8 @@ use std::time::{Duration, Instant};
 pub const TICK: Duration = Duration::from_secs(15);
 /// A confirming check happens at least this often while things look fine.
 pub const PERIODIC_CHECK: Duration = Duration::from_secs(10 * 60);
+/// A low-cost control-host check detects an idle PC losing its Internet connection.
+const CONNECTIVITY_CHECK: Duration = Duration::from_secs(60);
 /// `rst_after_hello + hello_retransmits` must grow by this much inside [`SYMPTOM_WINDOW`] to
 /// count as symptoms.
 pub const SYMPTOM_THRESHOLD: u64 = 3;
@@ -292,13 +298,15 @@ pub enum State {
     Starting,
     /// A selection (or the first check of a manual strategy) is running.
     Searching,
+    /// A network change or DNS failure is being evaluated.
+    Reconnecting,
     /// A strategy works.
     Active,
-    /// No site of the list needs a strategy; the mild default stays on.
+    /// No reachable site of the list needs a strategy; packets pass through unchanged.
     NotBlocked,
     /// No strategy opens any blocked site (auto), or the chosen strategy does not (manual).
     NoneWorks,
-    /// No control host is reachable: Auto stays in packet pass-through.
+    /// Confirmed Internet loss: all engine handles are closed. Wait for an explicit connect.
     Offline,
     /// The engine cannot start, died twice in a short time, or the worker panicked. It is
     /// retried every [`FAILED_RETRY`]; "try again" restarts at once.
@@ -310,6 +318,7 @@ impl fmt::Display for State {
         match self {
             State::Starting => f.write_str("starting"),
             State::Searching => f.write_str("searching"),
+            State::Reconnecting => f.write_str("reconnecting"),
             State::Active => f.write_str("active"),
             State::NotBlocked => f.write_str("not-blocked"),
             State::NoneWorks => f.write_str("none-works"),
@@ -334,6 +343,46 @@ pub struct Status {
     pub since: u64,
 }
 
+/// Actual packet processing, independent of the selection or connection phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PacketActivity {
+    #[default]
+    Stopped,
+    PassThrough,
+    Dpi(StrategyId),
+}
+
+/// DNS interception state. An installed interceptor does not imply resolver readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsActivity {
+    #[default]
+    Off,
+    Inactive,
+    Starting,
+    Ready { provider: &'static str, latency_ms: u64 },
+    ProviderChanged { provider: &'static str },
+    Failed { provider: &'static str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuntimeStatus {
+    pub packets: PacketActivity,
+    pub dns: DnsActivity,
+}
+
+impl RuntimeStatus {
+    pub fn inactive(dns_wanted: bool) -> Self {
+        Self {
+            packets: PacketActivity::Stopped,
+            dns: if dns_wanted {
+                DnsActivity::Inactive
+            } else {
+                DnsActivity::Off
+            },
+        }
+    }
+}
+
 fn isp_label(info: &IspInfo, failed: bool) -> String {
     if failed {
         return "unknown".to_owned();
@@ -356,6 +405,15 @@ pub trait EngineApi: Send {
     fn stats(&self) -> StatsSnapshot;
     /// False once the packet loop thread has exited.
     fn is_running(&self) -> bool;
+    fn packet_strategy(&self) -> Option<StrategyId>;
+    fn packet_loop_running(&self) -> bool {
+        self.is_running()
+    }
+    fn dns_loop_running(&self) -> bool {
+        self.dns_stats().is_some()
+    }
+    fn poll_dns(&self) {}
+    fn refresh_dns_targets(&self, _targets: &[String]) {}
     /// Counters of the DNS interceptor, if it is running.
     fn dns_stats(&self) -> Option<DnsStats> {
         None
@@ -372,6 +430,21 @@ impl EngineApi for Engine {
     fn is_running(&self) -> bool {
         Engine::is_running(self)
     }
+    fn packet_strategy(&self) -> Option<StrategyId> {
+        Engine::packet_strategy(self)
+    }
+    fn packet_loop_running(&self) -> bool {
+        Engine::packet_loop_running(self)
+    }
+    fn dns_loop_running(&self) -> bool {
+        Engine::dns_loop_running(self)
+    }
+    fn poll_dns(&self) {
+        Engine::poll_dns(self)
+    }
+    fn refresh_dns_targets(&self, targets: &[String]) {
+        Engine::refresh_dns_targets(self, targets)
+    }
     fn dns_stats(&self) -> Option<DnsStats> {
         Engine::dns_stats(self)
     }
@@ -380,6 +453,9 @@ impl EngineApi for Engine {
 /// Starts engines (the first one, and the restarts after a crash).
 pub trait EngineFactory: Send {
     fn start(&mut self, opts: &EngineOptions) -> anyhow::Result<Box<dyn EngineApi>>;
+    fn start_cancellable(&mut self, opts: &EngineOptions, _cancel: &AtomicBool) -> anyhow::Result<Box<dyn EngineApi>> {
+        self.start(opts)
+    }
 }
 
 /// Starts the real WinDivert engine.
@@ -388,6 +464,9 @@ pub struct SystemEngine;
 impl EngineFactory for SystemEngine {
     fn start(&mut self, opts: &EngineOptions) -> anyhow::Result<Box<dyn EngineApi>> {
         Ok(Box::new(Engine::start(opts.clone())?))
+    }
+    fn start_cancellable(&mut self, opts: &EngineOptions, cancel: &AtomicBool) -> anyhow::Result<Box<dyn EngineApi>> {
+        Ok(Box::new(Engine::start_cancellable(opts.clone(), cancel)?))
     }
 }
 
@@ -594,9 +673,9 @@ fn run_cancellable<T: Send + 'static>(
 }
 
 /// A [`Prober`] that stops waiting when the supervisor is stopped (the answer is then `Timeout`).
-struct CancelProber<'a> {
-    inner: &'a Arc<dyn Prober + Send + Sync>,
-    cancel: &'a AtomicBool,
+pub(crate) struct CancelProber<'a> {
+    pub(crate) inner: &'a Arc<dyn Prober + Send + Sync>,
+    pub(crate) cancel: &'a AtomicBool,
 }
 
 impl Prober for CancelProber<'_> {
@@ -626,6 +705,13 @@ impl Prober for CancelProber<'_> {
             inner.probe_large(&host, timeout)
         })
         .unwrap_or(ProbeResult::Timeout)
+    }
+
+    fn internet_transport_ok(&self, timeout: Duration) -> bool {
+        if self.cancelled() { return false; }
+        let inner = Arc::clone(self.inner);
+        run_cancellable(self.cancel, timeout + PROBE_GRACE, move || inner.internet_transport_ok(timeout))
+            .unwrap_or(false)
     }
 }
 
@@ -723,12 +809,15 @@ struct Core {
     netid_kind: NetIdKind,
     /// A fallback id (asn/unknown) seen instead of a MAC-based one, and for how many ticks.
     net_pending: Option<(String, u32)>,
+    last_dns_ready: Option<&'static str>,
+    dns_needs_baseline: bool,
     /// Index into [`BACKOFF`] for the next selection that ends in `NoneWorks`.
     backoff_step: usize,
     /// When the backoff after a `NoneWorks` runs out.
     next_retry: Option<Duration>,
     /// Monotonic time of the end of the last check or selection.
     last_check: Duration,
+    last_connectivity_check: Duration,
     /// Counters at the last tick (or after the last check/selection).
     prev_stats: StatsSnapshot,
     /// Clock readings just before the last wait, to measure how long the wait really took.
@@ -806,9 +895,12 @@ impl Core {
             netid: String::new(),
             netid_kind: NetIdKind::Unknown,
             net_pending: None,
+            last_dns_ready: None,
+            dns_needs_baseline: false,
             backoff_step: 0,
             next_retry: None,
             last_check: now,
+            last_connectivity_check: now,
             prev_stats: StatsSnapshot::default(),
             wait_mono: now,
             wait_wall: wall,
@@ -839,7 +931,7 @@ impl Core {
 
     fn status_strategy(&self) -> Option<StrategyId> {
         match (&self.state, self.cfg.strategy) {
-            (State::Starting | State::Failed(_), _) => None,
+            (State::Starting | State::Reconnecting | State::Offline | State::Failed(_), _) => None,
             (_, StrategyChoice::Manual(s)) => Some(s),
             (State::Active, _) if !self.opts.paused => Some(self.opts.strategy),
             _ => None,
@@ -910,7 +1002,10 @@ impl Core {
     /// Start an engine with the current options and put it in the slot. On failure the state
     /// becomes `Failed`.
     fn start_engine(&mut self) -> bool {
-        match self.factory.start(&self.opts) {
+        if self.stopping() { return false; }
+        let net = self.netid_src.current(self.isp.trusted_asn());
+        self.opts.dns_preferred = if self.cfg.dns == DnsChoice::Auto { self.cache.dns_provider(&net.id) } else { None };
+        match self.factory.start_cancellable(&self.opts, &self.shared.cancel) {
             Ok(engine) => {
                 let mut slot = lock(&self.shared.engine);
                 // Checked under the slot lock: `stop` raises the flag first and then takes the
@@ -924,10 +1019,11 @@ impl Core {
                 drop(slot);
                 self.engine_started = self.clock.mono();
                 self.prev_stats = self.engine_stats();
+                self.last_dns_ready = self.ready_dns_provider();
                 true
             }
             Err(e) => {
-                self.fail(format!("cannot start the engine: {e:#}"));
+                if !self.stopping() { self.fail(format!("cannot start the engine: {e:#}")); }
                 false
             }
         }
@@ -958,14 +1054,28 @@ impl Core {
         control_ok(&p, &self.cfg, self.timeout)
     }
 
-    /// Is the network back? Probe in pass-through and restore the previous pause state.
-    fn offline_probe(&mut self) -> bool {
-        let was_paused = self.opts.paused;
-        self.set_paused(true);
-        std::thread::sleep(self.settle);
-        let reachable = self.control_probe();
-        self.set_paused(was_paused);
-        reachable
+    fn ready_dns_provider(&self) -> Option<&'static str> {
+        if self.cfg.dns == DnsChoice::Off { return None; }
+        let slot = lock(&self.shared.engine);
+        let stats = slot.as_deref()?.dns_stats()?;
+        matches!(stats.readiness, ResolverReadiness::Ready { .. }).then_some(stats.provider)
+    }
+
+    fn observe_dns(&mut self) -> bool {
+        let ready = self.ready_dns_provider();
+        let changed = ready.is_some() && ready != self.last_dns_ready;
+        self.last_dns_ready = ready;
+        if self.cfg.dns == DnsChoice::Auto {
+            if let Some(provider) = ready.and_then(DnsProvider::from_name) {
+                self.dns_needs_baseline |= self.cache.dns_provider(&self.netid).is_some_and(|old| old != provider);
+                if self.cache.remember_dns(&self.netid, provider, crate::auto::cache::now_secs()) {
+                    if let Err(e) = self.cache.save() {
+                        tracing::warn!("cannot save DNS provider preference: {e:#}");
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// (Re-)detect the ISP and recompute the network id from it; the new id becomes the
@@ -992,7 +1102,19 @@ impl Core {
         self.netid = id.id;
         self.netid_kind = id.kind;
         self.net_pending = None;
+        self.observe_dns();
         self.publish();
+    }
+
+    /// With no gateway identity, an Auto DNS connection needs the trusted ASN before it
+    /// can reuse a network preference. The usual MAC-based path still starts DNS first.
+    fn detect_before_dns_if_needed(&mut self) -> bool {
+        if self.cfg.dns == DnsChoice::Auto && self.netid_src.current(None).kind == NetIdKind::Unknown {
+            self.detect_isp();
+            true
+        } else {
+            false
+        }
     }
 
     // ---- work ----
@@ -1001,6 +1123,7 @@ impl Core {
     /// by our own probing must not count as symptoms.
     fn after_work(&mut self) {
         self.last_check = self.clock.mono();
+        self.last_connectivity_check = self.last_check;
         self.prev_stats = self.engine_stats();
         // The symptoms that led here are answered by this work.
         self.window.clear();
@@ -1022,7 +1145,9 @@ impl Core {
         if self.stopping() {
             return;
         }
-        self.set_state(State::Searching);
+        let dns_changed = std::mem::take(&mut self.dns_needs_baseline);
+        let fresh = fresh || dns_changed;
+        if self.state != State::Reconnecting { self.set_state(State::Searching); }
         let found = self.with_select(fresh, |ctl, prober, ask, cache| {
             select::run(ctl, prober, ask, cache)
         });
@@ -1112,12 +1237,32 @@ impl Core {
         }
     }
 
-    /// No usable network: Auto rests in pass-through; manual stays configured.
+    /// Confirm loss with all interception removed. A working ordinary control or independent
+    /// IP transport means the Internet is still reachable, even if the configured DNS is down.
     fn go_offline(&mut self) {
-        self.opts.paused = self.auto();
+        self.opts.paused = true;
         self.next_partial_retry = None;
-        self.apply_opts();
-        self.set_state(State::Offline);
+        self.set_state(State::Reconnecting);
+        self.shared.drop_engine();
+        let mut reachable = false;
+        for _ in 0..2 {
+            if self.stopping() { return; }
+            if self.control_probe() { reachable = true; break; }
+        }
+        if !reachable && !self.stopping() {
+            let p = CancelProber { inner: &self.prober, cancel: &self.shared.cancel };
+            reachable = p.internet_transport_ok(self.timeout);
+        }
+        if self.stopping() { return; }
+        if !reachable {
+            self.set_state(State::Offline);
+            tracing::info!("Internet connection lost; engine and DNS stopped");
+            return;
+        }
+        self.opts.paused = self.auto();
+        if self.start_engine() {
+            self.apply_outcome(SelectOutcome::NoneWorks);
+        }
     }
 
     /// The symptom cooldown starts over.
@@ -1328,11 +1473,13 @@ impl Core {
                 return;
             }
             self.take_sites(&found);
-            self.set_state(match found.outcome {
+            if found.outcome == SelectOutcome::Offline {
+                self.go_offline();
+            } else { self.set_state(match found.outcome {
                 SelectOutcome::Chosen(_) | SelectOutcome::NotBlocked => State::Active,
-                SelectOutcome::Offline => State::Offline,
+                SelectOutcome::Offline => unreachable!(),
                 SelectOutcome::NoneWorks | SelectOutcome::Cancelled => State::NoneWorks,
-            });
+            }); }
         }
         if why == Some(Trigger::Symptoms) {
             self.start_cooldown();
@@ -1342,10 +1489,22 @@ impl Core {
 
     fn on_network_changed(&mut self) {
         self.asked_again.clear();
+        self.set_state(State::Reconnecting);
+        let mut detected = false;
+        // A resolver verified on the old network is no longer evidence. Reopen the engine
+        // once, also discarding stale target IPs learned on the previous network.
+        if self.cfg.dns != DnsChoice::Off || !self.engine_alive() {
+            self.opts.paused = self.auto();
+            self.shared.drop_engine();
+            self.isp = unknown_isp();
+            detected = self.detect_before_dns_if_needed();
+            if !self.start_engine() { return; }
+            if detected { self.observe_dns(); }
+        }
         if self.auto() {
-            self.reselect(true);
+            self.reselect(!detected);
         } else {
-            self.detect_isp();
+            if !detected { self.detect_isp(); }
             if !self.stopping() {
                 self.manual_check(None);
             }
@@ -1371,10 +1530,11 @@ impl Core {
     /// First run: engine, ISP, then the first selection (or check of the manual strategy).
     fn startup(&mut self) {
         self.set_state(State::Starting);
+        let detected = self.detect_before_dns_if_needed();
         if !self.start_engine() {
             return;
         }
-        self.detect_isp();
+        if detected { self.observe_dns(); } else { self.detect_isp(); }
         self.first_run();
     }
 
@@ -1401,10 +1561,11 @@ impl Core {
         self.window.clear();
         self.net_pending = None;
         self.set_state(State::Starting);
+        let detected = self.detect_before_dns_if_needed();
         if !self.start_engine() {
             return;
         }
-        self.detect_isp();
+        if detected { self.observe_dns(); } else { self.detect_isp(); }
         self.first_run();
     }
 
@@ -1450,6 +1611,21 @@ impl Core {
             }
             return;
         }
+        if self.state == State::Offline {
+            if recheck { self.recover(); }
+            return;
+        }
+
+        let id_now = self.netid_src.current(self.isp.trusted_asn());
+        if self.net_changed(&id_now) {
+            tracing::info!("trigger: {}", Trigger::NetworkChanged);
+            self.backoff_step = 0;
+            self.next_retry = None;
+            self.reset_cooldown();
+            self.window.clear();
+            self.on_network_changed();
+            return;
+        }
 
         let restarted = !self.engine_alive();
         if restarted {
@@ -1471,20 +1647,19 @@ impl Core {
         }
         self.window.add(mono, grown);
 
-        let id_now = self.netid_src.current(self.isp.trusted_asn());
-        if self.net_changed(&id_now) {
-            tracing::info!("trigger: {}", Trigger::NetworkChanged);
-            self.backoff_step = 0;
-            self.next_retry = None;
-            self.reset_cooldown();
-            self.window.clear();
-            self.on_network_changed();
-            return;
-        }
         if recheck {
             tracing::info!("trigger: the user asked to try again");
             self.backoff_step = 0;
             self.next_retry = None;
+            self.retry(true);
+            return;
+        }
+        if let Some(engine) = lock(&self.shared.engine).as_deref() { engine.poll_dns(); }
+        if self.observe_dns() {
+            if let Some(engine) = lock(&self.shared.engine).as_deref() {
+                engine.refresh_dns_targets(&self.opts.targets);
+            }
+            tracing::info!("DNS provider ready after a change; measuring again");
             self.retry(true);
             return;
         }
@@ -1496,12 +1671,6 @@ impl Core {
         }
 
         match self.state {
-            State::Offline => {
-                if self.offline_probe() && !self.stopping() {
-                    tracing::info!("the network is back");
-                    self.retry(false);
-                }
-            }
             State::NoneWorks if self.auto() => {
                 if restarted {
                     // A new engine may behave differently: start over on the next tick.
@@ -1543,6 +1712,16 @@ impl Core {
                         self.manual_check(trig);
                     }
                 }
+            }
+        }
+
+        if !self.stopping()
+            && matches!(self.state, State::Active | State::NotBlocked | State::NoneWorks)
+            && self.clock.mono().saturating_sub(self.last_connectivity_check) >= CONNECTIVITY_CHECK
+        {
+            self.last_connectivity_check = self.clock.mono();
+            if !self.control_probe() && !self.stopping() {
+                self.retry(true);
             }
         }
     }
@@ -1654,14 +1833,35 @@ impl Supervisor {
         lock(&self.shared.status).clone()
     }
 
-    /// Secure DNS is switched on and an engine runs, but names go to the ISP resolver: every
-    /// provider failed (the breaker is open) or interception could not start. May wait for the
-    /// worker's short engine call, so do not ask from a UI thread.
-    pub fn secure_dns_down(&self) -> bool {
-        self.dns_wanted
-            && lock(&self.shared.engine)
-                .as_deref()
-                .is_some_and(|e| e.dns_stats().is_none_or(|d| d.breaker_open))
+    /// Packet and DNS state from the engine slot. Read from the controller worker.
+    pub fn runtime_status(&self) -> RuntimeStatus {
+        let slot = lock(&self.shared.engine);
+        let Some(engine) = slot.as_deref() else {
+            let mut status = RuntimeStatus::inactive(self.dns_wanted);
+            if self.dns_wanted && matches!(lock(&self.shared.status).state, State::Starting | State::Reconnecting) {
+                status.dns = DnsActivity::Starting;
+            }
+            return status;
+        };
+        let packets = if engine.packet_loop_running() {
+            engine.packet_strategy().map_or(PacketActivity::PassThrough, PacketActivity::Dpi)
+        } else {
+            PacketActivity::Stopped
+        };
+        let dns = if self.dns_wanted {
+            match engine.dns_stats() {
+                Some(stats) if engine.dns_loop_running() => match stats.readiness {
+                    ResolverReadiness::Starting => DnsActivity::Starting,
+                    ResolverReadiness::Ready { latency_ms } => DnsActivity::Ready { provider: stats.provider, latency_ms },
+                    ResolverReadiness::ProviderChanged => DnsActivity::ProviderChanged { provider: stats.provider },
+                    ResolverReadiness::Failed => DnsActivity::Failed { provider: stats.provider },
+                },
+                _ => DnsActivity::Failed { provider: "" },
+            }
+        } else {
+            DnsActivity::Off
+        };
+        RuntimeStatus { packets, dns }
     }
 
     /// The user's "try again": select again now (backoff reset), or restart after a failure.
@@ -1734,7 +1934,6 @@ mod tests {
     /// Probes of one check: the seven hosts of the prefilled sites and two control hosts.
     const CHECK: usize = 9;
     /// Probes of one control measurement (the default control hosts).
-    const CONTROLS: usize = 2;
 
     // ---- pure functions ----
 
@@ -1889,6 +2088,10 @@ mod tests {
         /// Strategies that break only `example.com`, not the other control host.
         breaks_example: Vec<StrategyId>,
         offline: bool,
+        transport_reachable: bool,
+        dns_provider: Option<&'static str>,
+        dns_readiness: ResolverReadiness,
+        preferred_dns_starts: Vec<Option<DnsProvider>>,
         stats: StatsSnapshot,
         running: bool,
         starts: usize,
@@ -1931,11 +2134,26 @@ mod tests {
         fn is_running(&self) -> bool {
             lock(&self.0).running
         }
+        fn packet_strategy(&self) -> Option<StrategyId> {
+            let w = lock(&self.0);
+            if w.paused { None } else { w.strategy }
+        }
+        fn dns_stats(&self) -> Option<DnsStats> {
+            let w = lock(&self.0);
+            Some(DnsStats {
+                provider: w.dns_provider?,
+                readiness: w.dns_readiness,
+                breaker_open: w.dns_readiness == ResolverReadiness::Failed,
+                ..DnsStats::default()
+            })
+        }
     }
 
     impl Drop for MockEngine {
         fn drop(&mut self) {
-            lock(&self.0).engine_drops += 1;
+            let mut w = lock(&self.0);
+            w.engine_drops += 1;
+            w.running = false;
         }
     }
 
@@ -1945,6 +2163,7 @@ mod tests {
         fn start(&mut self, opts: &EngineOptions) -> anyhow::Result<Box<dyn EngineApi>> {
             let mut w = lock(&self.0);
             w.starts += 1;
+            w.preferred_dns_starts.push(opts.dns_preferred);
             if w.fail_start {
                 anyhow::bail!("boom");
             }
@@ -1983,7 +2202,7 @@ mod tests {
             if host == "example.com" || host == "www.microsoft.com" {
                 let breaks = w.broken.contains(&strat)
                     || (host == "example.com" && w.breaks_example.contains(&strat));
-                return if !w.paused && breaks {
+                return if w.running && !w.paused && breaks {
                     ProbeResult::Timeout
                 } else {
                     OK
@@ -2012,6 +2231,10 @@ mod tests {
 
         fn probe_large(&self, host: &str, _t: Duration) -> ProbeResult {
             self.answer(host, false)
+        }
+
+        fn internet_transport_ok(&self, _timeout: Duration) -> bool {
+            lock(&self.0).transport_reachable
         }
     }
 
@@ -2308,6 +2531,38 @@ mod tests {
     }
 
     #[test]
+    fn auto_dns_rechecks_the_preference_on_each_network() {
+        let cfg = Config { dns: DnsChoice::Auto, ..Config::default() };
+        let mut r = Rig::new(cfg, |w| {
+            w.blocked = true;
+            w.working = vec![FakeTtl];
+            w.dns_provider = Some("google");
+            w.dns_readiness = ResolverReadiness::Ready { latency_ms: 14 };
+        });
+        r.core.cache.remember_dns(NET_A, DnsProvider::Google, 1);
+        r.core.cache.remember_dns(NET_B, DnsProvider::Quad9, 2);
+        r.core.startup();
+        assert_eq!(r.with(|w| w.preferred_dns_starts.clone()), [Some(DnsProvider::Google)]);
+        r.with(|w| {
+            w.netid = NET_B.to_owned();
+            w.dns_provider = Some("quad9");
+        });
+        r.tick();
+        assert_eq!(r.with(|w| w.preferred_dns_starts.clone()), [Some(DnsProvider::Google), Some(DnsProvider::Quad9)]);
+        assert_eq!(r.state(), State::Active);
+        r.with(|w| w.dns_readiness = ResolverReadiness::Failed);
+        r.tick();
+        let baselines = r.with(|w| w.baseline_probes);
+        r.with(|w| {
+            w.dns_provider = Some("cloudflare");
+            w.dns_readiness = ResolverReadiness::Ready { latency_ms: 21 };
+        });
+        r.tick();
+        assert_eq!(r.core.cache.dns_provider(NET_B), Some(DnsProvider::Cloudflare));
+        assert!(r.with(|w| w.baseline_probes) > baselines);
+    }
+
+    #[test]
     fn network_change_resets_the_backoff() {
         let mut r = Rig::blocked(&[]);
         assert_eq!(r.state(), State::NoneWorks);
@@ -2326,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_then_back() {
+    fn confirmed_offline_stops_and_waits_for_explicit_retry() {
         let mut r = Rig::blocked(&[FakeTtl]);
         assert_eq!(r.status().strategy, Some(FakeTtl));
         // The network dies; the symptoms bring us to look.
@@ -2334,28 +2589,32 @@ mod tests {
         r.bump(3, 0);
         r.tick();
         assert_eq!(r.state(), State::Offline);
-        assert!(r.with(|w| w.paused), "pass-through while offline");
-        let (pauses, probes) = r.with(|w| (w.pauses, w.probes));
-        // While offline: each tick pauses once, probes the control hosts, unpauses.
-        for i in 1..=3 {
+        assert!(lock(&r.shared.engine).is_none());
+        let (starts, probes) = r.with(|w| (w.starts, w.probes));
+        for _ in 1..=3 {
             r.tick();
             assert_eq!(r.state(), State::Offline);
-            assert_eq!(r.with(|w| w.probes), probes + i * CONTROLS);
-            assert_eq!(r.with(|w| w.pauses), pauses);
-            assert!(r.with(|w| w.paused));
+            assert_eq!(r.with(|w| w.probes), probes);
+            assert_eq!(r.with(|w| w.starts), starts);
         }
-        // The network is back: the control probe (paused once more), then the cached strategy
-        // is chosen again with no baseline measurement.
         r.with(|w| w.offline = false);
+        r.tick();
+        assert_eq!(r.state(), State::Offline);
+        r.shared.wake.notify_recheck();
         r.tick();
         assert_eq!(r.state(), State::Active);
         assert_eq!(r.status().strategy, Some(FakeTtl));
         assert!(!r.with(|w| w.paused), "the engine must not stay paused");
-        assert_eq!(
-            r.with(|w| w.pauses),
-            pauses,
-            "remained in pass-through until cached candidate"
-        );
+        assert_eq!(r.with(|w| w.starts), starts + 1);
+    }
+
+    #[test]
+    fn idle_connection_loss_is_detected_by_control_heartbeat() {
+        let mut r = Rig::blocked(&[FakeTtl]);
+        r.with(|w| w.offline = true);
+        for _ in 0..4 { r.tick(); }
+        assert_eq!(r.state(), State::Offline);
+        assert!(lock(&r.shared.engine).is_none());
     }
 
     #[test]
@@ -2401,11 +2660,12 @@ mod tests {
         for _ in 0..39 {
             r.tick();
         }
-        assert_eq!(r.with(|w| w.probes), probes, "585 s: nothing yet");
+        let heartbeats = 9 * 2; // two control hosts at each completed minute
+        assert_eq!(r.with(|w| w.probes), probes + heartbeats, "585 s: only controls");
         r.tick();
-        assert_eq!(r.with(|w| w.probes), probes + CHECK, "600 s: one check");
+        assert_eq!(r.with(|w| w.probes), probes + heartbeats + CHECK, "600 s: one full check");
         r.tick();
-        assert_eq!(r.with(|w| w.probes), probes + CHECK);
+        assert_eq!(r.with(|w| w.probes), probes + heartbeats + CHECK);
     }
 
     #[test]
@@ -2423,7 +2683,7 @@ mod tests {
         r.clock.advance(TICK);
         let probes = r.with(|w| w.probes);
         r.core.tick();
-        assert_eq!(r.with(|w| w.probes), probes);
+        assert_eq!(r.with(|w| w.probes), probes + 2, "only the connectivity heartbeat");
     }
 
     /// One hour of ticks with symptoms all the time; returns how often a search measured.
@@ -2591,11 +2851,9 @@ mod tests {
         r.bump(3, 0);
         r.tick();
         assert_eq!(r.state(), State::Offline);
-        assert!(
-            !r.with(|w| w.paused),
-            "a manual strategy never pauses for good"
-        );
+        assert!(lock(&r.shared.engine).is_none());
         r.with(|w| w.offline = false);
+        r.shared.wake.notify_recheck();
         r.tick();
         assert_eq!(
             r.state(),
@@ -2797,7 +3055,7 @@ mod tests {
         }
         r.bump(1, 0);
         r.tick();
-        assert_eq!(r.with(|w| w.probes), probes, "the first two are 75 s old");
+        assert_eq!(r.with(|w| w.probes), probes + 2, "only the heartbeat; the first two symptoms are 75 s old");
     }
 
     #[test]
@@ -2905,28 +3163,27 @@ mod tests {
     }
 
     #[test]
-    fn offline_rests_in_pass_through() {
+    fn offline_stops_all_handles_without_background_probes() {
         let mut r = Rig::blocked(&[FakeTtl]);
         r.with(|w| w.offline = true);
         r.bump(3, 0);
         r.tick();
         assert_eq!(r.state(), State::Offline);
-        assert!(r.with(|w| w.paused), "pass-through while offline");
+        assert!(lock(&r.shared.engine).is_none());
         assert_eq!(r.with(|w| w.strategy), Some(FakeTtl), "last known strategy");
-        // Each retry pauses once, probes the control host, and unpauses.
+        // Confirmed offline is idle; no more probes or starts until requested.
         let (pauses, probes) = r.with(|w| (w.pauses, w.probes));
         r.tick();
         assert_eq!(r.with(|w| w.pauses), pauses);
-        assert_eq!(r.with(|w| w.probes), probes + CONTROLS);
-        assert!(r.with(|w| w.paused));
+        assert_eq!(r.with(|w| w.probes), probes);
     }
 
     #[test]
-    fn offline_without_a_known_strategy_rests_in_pass_through() {
+    fn offline_without_a_known_strategy_stops_engine() {
         let mut r = Rig::new(Config::default(), |w| w.offline = true);
         r.core.startup();
         assert_eq!(r.state(), State::Offline);
-        assert!(r.with(|w| w.paused));
+        assert!(lock(&r.shared.engine).is_none());
         assert_eq!(r.status().strategy, None);
     }
 
@@ -2951,6 +3208,20 @@ mod tests {
         r.with(|w| w.dead.push("www.microsoft.com".into()));
         r.step(10 * MIN);
         assert_eq!(r.state(), State::Offline);
+    }
+
+    #[test]
+    fn reachable_ip_transport_prevents_a_dns_failure_from_looking_offline() {
+        let mut r = Rig::blocked(&[FakeTtl]);
+        r.with(|w| {
+            w.dead = vec!["example.com".into(), "www.microsoft.com".into()];
+            w.transport_reachable = true;
+        });
+        r.bump(3, 0);
+        r.tick();
+        assert_eq!(r.state(), State::NoneWorks);
+        assert!(lock(&r.shared.engine).is_some());
+        assert!(r.with(|w| w.paused));
     }
 
     #[test]
@@ -3245,9 +3516,7 @@ mod tests {
         assert!(wait_for(|| sup.status().state == State::Active));
         lock(&w).offline = true;
         assert!(wait_for(|| sup.status().state == State::Offline));
-        // Stop in the middle of an offline probe, too.
-        hold.hold.store(true, Ordering::SeqCst);
-        assert!(wait_for(|| hold.entered.load(Ordering::SeqCst) > 0));
+        // Confirmed loss has already dropped the engine and no new probe is scheduled.
         assert_stops_promptly(sup);
         assert_eq!(lock(&w).engine_drops, 1);
         hold.hold.store(false, Ordering::SeqCst);
