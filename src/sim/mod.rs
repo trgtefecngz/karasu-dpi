@@ -1814,7 +1814,7 @@ mod tests {
             asn: 0,
             org: String::new(),
             known: None,
-            trusted: false,
+            https_asn: false,
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let found = run(
@@ -1828,6 +1828,9 @@ mod tests {
                 cancel: &cancel,
                 settle: Duration::ZERO,
                 fresh: false,
+                only: None,
+                now: 0,
+                same_network: &|| true,
             },
             &mut Cache::in_memory(),
         );

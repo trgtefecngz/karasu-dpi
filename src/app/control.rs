@@ -5,15 +5,19 @@
 //! change what is *wanted*; the worker then takes one step at a time towards it and looks at the
 //! commands again after every step, so quick clicks collapse into the last wish.
 //!
-//! A supervisor cannot change its config, so a changed choice means stop and start again.
+//! A supervisor cannot change its config, so a changed choice means stop and start again. While
+//! connected that waits for [`Cmd::Apply`]: a choice is saved at once, and the connection goes on with
+//! the settings it was made with (`Worker::applied`). What differs between the two is [`Waiting`].
 
 use crate::auto::monitor::{self, RuntimeStatus, State, Supervisor};
 use crate::auto::select::SiteResult;
 use crate::compare::{Comparison, Stage};
-use crate::config::{Config, DnsChoice, IspChoice, Mode, NetworkSettings, Preferences, StrategyChoice, ThemeChoice};
+use crate::config::{Config, DnsChoice, IspChoice, Mode, NetworkSettings, Preferences, StrategyChoice, ThemeChoice, Trouble};
 use crate::diag;
 use crate::engine::StrategyId;
+use crate::health::DnsSeen;
 use crate::net::netid::{Link, LinkKind};
+use crate::platform::autostart::NotInstalled;
 use crate::scan::Found;
 use crate::sites::{self, Site, SiteId};
 use crate::targets::SuffixSet;
@@ -30,6 +34,9 @@ const POLL: Duration = Duration::from_millis(500);
 /// How often the network is looked at while profiles follow it.
 pub const NETWORK_POLL: Duration = Duration::from_secs(5);
 
+/// How often Windows is asked in a row whether the app starts with it when it does not say.
+const AUTOSTART_TRIES: u32 = 5;
+
 type OnEvent = dyn Fn(Event) + Send + Sync;
 type OnProgress<'a> = &'a mut dyn FnMut(&diag::Progress);
 type StartDeps = dyn Fn(&Config) -> (monitor::Deps, Vec<String>) + Send;
@@ -41,13 +48,14 @@ type Compare = dyn Fn(
         &mut dyn FnMut(Stage, &Comparison),
     ) -> Option<Comparison>
     + Send;
-type RunDiag = dyn Fn(&Config, Arc<AtomicBool>, OnProgress<'_>) -> Result<PathBuf> + Send;
+type RunDiag = dyn Fn(&Config, Option<DnsSeen>, Arc<AtomicBool>, OnProgress<'_>) -> Result<PathBuf> + Send;
 
 /// What the worker needs from the outside: the real machine, or the preview's fakes.
 pub struct Backend {
     /// Dependencies and target list for a new supervisor.
     pub start: Box<StartDeps>,
-    /// Write a diagnostics report; must return soon after the flag is raised.
+    /// Write a diagnostics report, with what Secure DNS saw while connected; must return soon
+    /// after the flag is raised.
     pub diag: Box<RunDiag>,
     /// The connection test with the method that was in use, if any. `None` when the flag was raised.
     pub compare: Box<Compare>,
@@ -58,8 +66,8 @@ pub struct Backend {
     /// How often [`Backend::network`] is asked.
     pub network_poll: Duration,
     pub config_path: PathBuf,
-    /// Does the app start with Windows? Asked once, at the start.
-    pub autostart: Box<dyn Fn() -> bool + Send>,
+    /// Does the app start with Windows? Asked at the start and after a change that failed.
+    pub autostart: Box<dyn Fn() -> Result<bool> + Send>,
     pub set_autostart: Box<dyn Fn(bool) -> Result<()> + Send>,
 }
 
@@ -96,6 +104,10 @@ pub enum Cmd {
     Discover(SiteId),
     /// Start with Windows.
     SetAutostart(bool),
+    /// Reconnect with everything that was changed since the connection was made.
+    Apply,
+    /// Go back to the settings the connection was made with.
+    Discard,
     /// Compare the connection without the app, with Secure DNS, and with the method as well.
     Test,
     /// Write the full diagnostics report.
@@ -128,6 +140,8 @@ pub enum Note {
     ReportCancelled,
     ReportFailed(String),
     NotSaved,
+    /// The settings file could not be used, or not all of it.
+    Settings(Trouble),
     InvalidDns,
     /// A site was asked for more addresses; this many new ones wait for review.
     Discovered(usize),
@@ -135,8 +149,59 @@ pub enum Note {
     DiscoverFailed,
     /// "Start with Windows" could not be changed.
     AutostartFailed,
+    /// Start with Windows was asked of a copy that is not installed.
+    NotInstalled,
     Profile(ProfileNews, String),
     ProfileRefused(&'static str),
+    /// Connected again with this many changes.
+    Applied(usize),
+}
+
+/// The changes that wait for [`Cmd::Apply`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Waiting {
+    pub mode: bool,
+    pub method: bool,
+    pub isp: bool,
+    pub dns: bool,
+    pub quic: bool,
+    pub udp: bool,
+    /// Sites that were switched, added, removed, or lost an address.
+    pub sites: Vec<SiteId>,
+}
+
+impl Waiting {
+    fn between(old: &Config, new: &Config) -> Waiting {
+        let mut sites = Vec::new();
+        if old.sites != new.sites {
+            let find = |list: &'_ [Site], id: &SiteId| list.iter().position(|s| s.id() == *id);
+            for site in &new.sites {
+                let before = find(&old.sites, &site.id()).map(|i| &old.sites[i]);
+                if needs_reconnect(before, Some(site)) {
+                    sites.push(site.id());
+                }
+            }
+            for site in &old.sites {
+                if find(&new.sites, &site.id()).is_none() && needs_reconnect(Some(site), None) {
+                    sites.push(site.id());
+                }
+            }
+        }
+        Waiting {
+            mode: old.mode != new.mode,
+            method: old.strategy != new.strategy,
+            isp: old.isp != new.isp,
+            dns: old.dns != new.dns,
+            quic: old.quic_block != new.quic_block,
+            udp: old.udp_fake != new.udp_fake,
+            sites,
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        [self.mode, self.method, self.isp, self.dns, self.quic, self.udp].into_iter().filter(|b| *b).count()
+            + self.sites.len()
+    }
 }
 
 /// What happened to the profile of a [`Note::Profile`].
@@ -166,6 +231,9 @@ pub struct View {
     /// The site that is being asked for more addresses on the user's wish.
     pub discovering: Option<SiteId>,
     pub autostart: bool,
+    /// How many [`Cmd::SetAutostart`] have been dealt with. Fewer than were sent means that
+    /// `autostart` is older than what the user chose.
+    pub autostart_taken: u32,
     /// The strategy in use, when there is one to show.
     pub strategy: Option<StrategyId>,
     pub runtime: RuntimeStatus,
@@ -184,6 +252,24 @@ pub struct View {
     pub link: Option<LinkKind>,
     /// The last custom DNS address.
     pub custom_dns: Option<String>,
+    pub waiting: Waiting,
+    /// What the connection runs with, while something waits.
+    pub used: Option<(NetworkSettings, Vec<Site>)>,
+    /// The changes are being applied now.
+    pub applying: bool,
+}
+
+impl View {
+    /// The same with the settings the connection runs with: what is said about the connection must
+    /// not go by a choice that is not in use yet.
+    pub fn running(&self) -> std::borrow::Cow<'_, View> {
+        match &self.used {
+            None => std::borrow::Cow::Borrowed(self),
+            Some((network, sites)) => {
+                std::borrow::Cow::Owned(View { network: network.clone(), sites: sites.clone(), ..self.clone() })
+            }
+        }
+    }
 }
 
 /// What the worker tells the UI. Sent from the worker thread.
@@ -201,12 +287,34 @@ pub enum Event {
 /// Handle used by the UI thread. No call blocks.
 pub struct Controller {
     tx: mpsc::Sender<Request>,
-    cancel_diag: Mutex<Option<Arc<AtomicBool>>>,
+    /// The flags of the last test or report that was asked for.
+    job: Mutex<Option<Arc<JobFlags>>>,
+}
+
+#[derive(Default)]
+struct JobFlags {
+    cancel: Arc<AtomicBool>,
+    done: AtomicBool,
+}
+
+/// The worker's side of a job. Dropping it, for whatever reason, marks the job as done.
+struct Ticket(Arc<JobFlags>);
+
+impl Ticket {
+    fn cancelled(&self) -> bool {
+        self.0.cancel.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::SeqCst);
+    }
 }
 
 enum Request {
     Command(Cmd),
-    Job(Job, Arc<AtomicBool>),
+    Job(Job, Ticket),
 }
 
 /// Work that needs the engine stopped. The connection comes back after it.
@@ -224,10 +332,11 @@ impl Controller {
         let (tx, rx) = mpsc::channel();
         let on_event: Arc<OnEvent> = Arc::new(on_event);
         let on_crash = Arc::clone(&on_event);
-        let mut cfg = Config::load_or_default(&backend.config_path);
+        let (mut cfg, trouble) = Config::load(&backend.config_path);
         cfg.prepare_profiles();
         let worker = Worker {
             cfg,
+            trouble,
             backend,
             on_event,
             sup: None,
@@ -236,8 +345,12 @@ impl Controller {
             discover: VecDeque::new(),
             want: false,
             restart: false,
+            applied: None,
+            keep_sites: None,
+            applying: None,
             job: None,
             last_method: None,
+            last_dns: None,
             comparison: None,
             phase: Phase::Off,
             note: None,
@@ -247,7 +360,11 @@ impl Controller {
             link_seen: None,
             link_asked: None,
             shown: None,
+            worked: false,
             autostart: false,
+            autostart_unknown: None,
+            autostart_silent: 0,
+            autostart_taken: 0,
         };
         std::thread::Builder::new()
             .name("karasu-control".into())
@@ -258,25 +375,32 @@ impl Controller {
                     on_crash(Event::Crashed);
                 }
             })?;
-        Ok(Controller { tx, cancel_diag: Mutex::new(None) })
+        Ok(Controller { tx, job: Mutex::new(None) })
     }
 
     /// Returns false when the worker is gone (it crashed); its engine is stopped then.
+    ///
+    /// A test or report asked for while another one runs changes nothing: the buttons are off
+    /// then, but a second click can be faster than the panel. One that was cancelled and is still
+    /// ending does not count.
     pub fn send(&self, cmd: Cmd) -> bool {
-        // Each request has its own flag. A new test cannot clear an older cancellation.
-        let mut current = self.cancel_diag.lock().unwrap_or_else(PoisonError::into_inner);
+        // Each request has its own flags. A new test cannot clear an older cancellation.
+        let mut current = self.job.lock().unwrap_or_else(PoisonError::into_inner);
         let request = match cmd {
             Cmd::Diagnose | Cmd::Test => {
-                if let Some(old) = current.as_ref() {
-                    old.store(true, Ordering::SeqCst);
+                let busy = |j: &Arc<JobFlags>| {
+                    !j.done.load(Ordering::SeqCst) && !j.cancel.load(Ordering::SeqCst)
+                };
+                if current.as_ref().is_some_and(busy) {
+                    return true;
                 }
-                let cancel = Arc::new(AtomicBool::new(false));
-                *current = Some(cancel.clone());
-                Request::Job(if cmd == Cmd::Test { Job::Test } else { Job::Report }, cancel)
+                let flags = Arc::new(JobFlags::default());
+                *current = Some(Arc::clone(&flags));
+                Request::Job(if cmd == Cmd::Test { Job::Test } else { Job::Report }, Ticket(flags))
             }
             Cmd::Exit => {
-                if let Some(cancel) = current.as_ref() {
-                    cancel.store(true, Ordering::SeqCst);
+                if let Some(job) = current.as_ref() {
+                    job.cancel.store(true, Ordering::SeqCst);
                 }
                 Request::Command(cmd)
             }
@@ -286,8 +410,8 @@ impl Controller {
     }
 
     pub fn cancel_diag(&self) {
-        if let Some(cancel) = self.cancel_diag.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            cancel.store(true, Ordering::SeqCst);
+        if let Some(job) = self.job.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            job.cancel.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -318,6 +442,8 @@ struct Worker {
     backend: Backend,
     on_event: Arc<OnEvent>,
     cfg: Config,
+    /// What was wrong with the settings file at the start.
+    trouble: Option<Trouble>,
     sup: Option<Supervisor>,
     /// The site that is being asked for its addresses, and where the answer arrives. A run that
     /// is no longer wanted is left to end by itself; it has its own time limit.
@@ -328,12 +454,20 @@ struct Worker {
     discover: VecDeque<SiteId>,
     /// The user wants to be connected.
     want: bool,
-    /// A choice changed while connected.
+    /// The connection is to be made anew with the settings of now.
     restart: bool,
+    /// The settings the connection was made with. Kept while a job interrupts it.
+    applied: Option<Config>,
+    /// The next connection is made with these sites, not with those of the list.
+    keep_sites: Option<Vec<Site>>,
+    /// That many changes are being applied.
+    applying: Option<usize>,
     /// A test or a report was asked for.
-    job: Option<(Job, Arc<AtomicBool>)>,
+    job: Option<(Job, Ticket)>,
     /// The method that was in use when the engine was stopped for a job.
     last_method: Option<StrategyId>,
+    /// What Secure DNS saw in the last connection.
+    last_dns: Option<DnsSeen>,
     comparison: Option<Arc<Comparison>>,
     /// What to show while there is no supervisor.
     phase: Phase,
@@ -346,15 +480,31 @@ struct Worker {
     link_seen: Option<Link>,
     link_asked: Option<Instant>,
     shown: Option<View>,
+    /// The connection has worked since the last test.
+    worked: bool,
     autostart: bool,
+    /// When Windows did not say whether the app starts with it; it is asked again.
+    autostart_unknown: Option<Instant>,
+    /// How often in a row Windows did not say.
+    autostart_silent: u32,
+    autostart_taken: u32,
 }
 
 impl Worker {
     fn run(mut self, rx: &mpsc::Receiver<Request>) {
         self.refresh();
-        self.autostart = (self.backend.autostart)();
+        self.ask_autostart();
+        if let Some(trouble) = self.trouble {
+            self.say(Note::Settings(trouble));
+            // Before anything else has something to say.
+            self.refresh();
+        }
         loop {
             self.detach_offline();
+            self.report_applied();
+            if self.autostart_unknown.is_some_and(|t| t.elapsed() >= self.backend.network_poll) {
+                self.ask_autostart();
+            }
             self.follow_network();
             self.scan_sites();
             self.refresh();
@@ -366,7 +516,7 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => Some(Request::Command(Cmd::Exit)),
                 }
-            } else if self.cfg.auto_profile {
+            } else if self.cfg.auto_profile || self.autostart_unknown.is_some() {
                 match rx.recv_timeout(self.backend.network_poll) {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     c => Some(c.unwrap_or(Request::Command(Cmd::Exit))),
@@ -382,13 +532,27 @@ impl Worker {
                         return;
                     }
                     Request::Command(cmd) => self.accept(cmd),
-                    Request::Job(job, cancel) => {
+                    Request::Job(job, ticket) => {
                         self.note = None;
-                        self.job = Some((job, cancel));
+                        self.job = Some((job, ticket));
                     }
                 }
             }
             self.step();
+        }
+    }
+
+    fn ask_autostart(&mut self) {
+        match (self.backend.autostart)() {
+            Ok(on) => {
+                self.autostart = on;
+                self.autostart_unknown = None;
+                self.autostart_silent = 0;
+            }
+            Err(_) => {
+                self.autostart_silent += 1;
+                self.autostart_unknown = (self.autostart_silent < AUTOSTART_TRIES).then(Instant::now);
+            }
         }
     }
 
@@ -400,10 +564,126 @@ impl Worker {
     fn detach_offline(&mut self) {
         if self.sup.as_ref().is_some_and(|sup| sup.status().state == State::Offline) {
             if let Some(sup) = self.sup.take() { sup.stop(); }
+            // The engine went with the Internet, so this connection's lookups are not known; those
+            // of an earlier one must not pass for them.
+            self.last_dns = None;
             self.want = false;
             self.restart = false;
+            self.let_go();
+            self.applying = None;
             self.phase = Phase::InternetLost;
         }
+    }
+
+    // ---- changes that wait ----
+
+    /// The settings of the connection, while there is one. One that is about to be made anew holds
+    /// nothing back.
+    fn held(&self) -> Option<&Config> {
+        self.applied.as_ref().filter(|_| self.want && !self.restart)
+    }
+
+    /// What a test or report is about.
+    fn in_use(&self) -> &Config {
+        self.held().unwrap_or(&self.cfg)
+    }
+
+    fn waiting(&self) -> Waiting {
+        self.held().map_or_else(Waiting::default, |old| Waiting::between(old, &self.cfg))
+    }
+
+    /// The connection is over. A test of it does not speak for settings that were changed since,
+    /// and one that could not start the engine says nothing any more once a connection did.
+    fn let_go(&mut self) {
+        self.keep_sites = None;
+        let changed = self.applied.take().is_some_and(|old| Waiting::between(&old, &self.cfg).count() > 0);
+        let disproved = std::mem::take(&mut self.worked)
+            && self.comparison.as_ref().is_some_and(|c| c.engine_error.is_some());
+        if changed || disproved {
+            self.comparison = None;
+        }
+    }
+
+    /// Let the connection have what needs no new one: new addresses, titles, suggestions, and sites
+    /// that are off. The other sites stay in it as they were.
+    fn go_live(&mut self) {
+        if self.held().is_none() {
+            return;
+        }
+        let Some(applied) = &mut self.applied else {
+            return;
+        };
+        let mut old: Vec<Option<Site>> = std::mem::take(&mut applied.sites).into_iter().map(Some).collect();
+        let before = sites::targets(&Config { sites: old.iter().flatten().cloned().collect(), ..applied.clone() });
+        for site in &self.cfg.sites {
+            let same = old.iter_mut().find(|s| s.as_ref().is_some_and(|s| s.id() == site.id()));
+            let was = same.and_then(Option::take);
+            if !needs_reconnect(was.as_ref(), Some(site)) {
+                applied.sites.push(site.clone());
+            } else {
+                applied.sites.extend(was);
+            }
+        }
+        // What was removed from the list, at its old place.
+        for (i, gone) in old.into_iter().enumerate() {
+            if let Some(site) = gone.filter(|s| needs_reconnect(Some(s), None)) {
+                applied.sites.insert(i.min(applied.sites.len()), site);
+            }
+        }
+        let now = sites::targets(applied);
+        if now != before {
+            if let Some(sup) = &self.sup {
+                sup.set_targets(now);
+            }
+        }
+    }
+
+    fn apply(&mut self) {
+        let n = self.waiting().count();
+        if n > 0 {
+            self.applying = Some(n);
+            self.keep_sites = None;
+            self.restart = true;
+            self.comparison = None;
+        }
+    }
+
+    fn discard(&mut self) {
+        let Some(old) = self.held().cloned() else {
+            return;
+        };
+        self.cfg.apply_network_settings(old.network_settings());
+        let mut now = std::mem::take(&mut self.cfg.sites);
+        self.cfg.sites = old
+            .sites
+            .into_iter()
+            .map(|was| {
+                let Some(i) = now.iter().position(|s| s.id() == was.id()) else {
+                    return was;
+                };
+                let mut site = now.swap_remove(i);
+                if needs_reconnect(Some(&was), Some(&site)) {
+                    site.back_to(&was);
+                }
+                site
+            })
+            .collect();
+        self.go_live();
+        self.save();
+    }
+
+    /// Say it once the connection is there again.
+    fn report_applied(&mut self) {
+        let Some(n) = self.applying.filter(|_| !self.restart) else {
+            return;
+        };
+        match self.sup.as_ref().map(|s| s.status().state) {
+            Some(State::Active | State::NotBlocked) => self.say(Note::Applied(n)),
+            Some(State::NoneWorks | State::Failed(_) | State::Waiting | State::Offline) => {}
+            None if !self.want => {}
+            _ => return,
+        }
+        self.applying = None;
     }
 
     fn say(&mut self, note: Note) {
@@ -452,7 +732,12 @@ impl Worker {
         let before = self.cfg.active_profile.clone();
         match f(&mut self.cfg) {
             Err(why) => self.say(Note::ProfileRefused(why)),
-            Ok(restart) => {
+            Ok(changed) => {
+                // A profile is used at once, also when its settings were chosen by hand just before
+                // and wait.
+                let used = matches!(news, ProfileNews::Used | ProfileNews::Detected | ProfileNews::Deleted);
+                let behind = self.held().is_some_and(|c| c.network_settings() != self.cfg.network_settings());
+                let restart = changed || used && behind;
                 let deleted = news == ProfileNews::Deleted;
                 if self.cfg.auto_profile && matches!(news, ProfileNews::Used | ProfileNews::Created) {
                     // The network of this moment, not the last one seen; without one nothing is bound.
@@ -463,6 +748,8 @@ impl Worker {
                     }
                 }
                 if restart {
+                    // A profile says nothing about the sites; those that wait go on waiting.
+                    self.keep_sites = self.held().map(|c| c.sites.clone()).or(self.keep_sites.take());
                     self.restart = true;
                     self.comparison = None;
                 }
@@ -481,6 +768,10 @@ impl Worker {
                 self.want = true;
             }
             Cmd::Disconnect => self.want = false,
+            Cmd::Apply => self.apply(),
+            Cmd::Discard => self.discard(),
+            // A connection that failed is not tried again with what the user has replaced.
+            Cmd::Retry if self.waiting().count() > 0 && self.failed() => self.apply(),
             Cmd::Retry => {
                 if let Some(s) = &self.sup {
                     s.recheck();
@@ -541,10 +832,21 @@ impl Worker {
             Cmd::SetAutostart(on) => {
                 if let Err(e) = (self.backend.set_autostart)(on) {
                     tracing::error!("cannot change the start with Windows: {e:#}");
-                    self.say(Note::AutostartFailed);
+                    self.say(if e.is::<NotInstalled>() {
+                        Note::NotInstalled
+                    } else {
+                        Note::AutostartFailed
+                    });
+                    // What is true now, also after a failure half way. If Windows does not tell,
+                    // what was true before stands: "off" would be a guess.
+                    self.ask_autostart();
+                } else {
+                    // Verified already; asking Windows once more only takes time.
+                    self.autostart = on;
+                    self.autostart_unknown = None;
+                    self.autostart_silent = 0;
                 }
-                // What is true now, also after a failure half way.
-                self.autostart = (self.backend.autostart)();
+                self.autostart_taken = self.autostart_taken.wrapping_add(1);
             }
             Cmd::Diagnose | Cmd::Test => unreachable!("these requests carry a cancellation flag"),
             Cmd::Exit => {} // handled by `run`
@@ -558,25 +860,34 @@ impl Worker {
         }
     }
 
-    /// Apply a choice; save it and restart a running engine when it is a real change.
+    fn failed(&self) -> bool {
+        self.sup.as_ref().is_some_and(|s| matches!(s.status().state, State::Failed(_)))
+    }
+
+    /// Take a choice and save it. A connection that is there keeps what it was made with.
     fn change(&mut self, f: impl FnOnce(&mut Config) -> bool) {
         if !f(&mut self.cfg) {
             return;
         }
         self.save();
-        self.restart = true;
-        self.comparison = None;
+        if self.held().is_none() {
+            self.comparison = None;
+        }
     }
 
     fn save(&mut self) {
+        if self.trouble == Some(Trouble::Unread) {
+            // What the user had is still in there.
+            self.say(Note::Settings(Trouble::Unread));
+            return;
+        }
         if let Err(e) = self.cfg.save(&self.backend.config_path) {
             tracing::error!("cannot save the config: {e:#}");
             self.say(Note::NotSaved);
         }
     }
 
-    /// Take over the edited list. The engine restarts only when that is needed: new addresses
-    /// reach a running one, and titles or suggestions do not concern it at all.
+    /// Take over the edited list. A connection gets at once what it can take as it is; the rest waits.
     fn set_sites(&mut self, mut list: Vec<Site>) {
         self.lists_taken = self.lists_taken.wrapping_add(1);
         sites::keep_discoveries(&mut list, &self.cfg.sites);
@@ -586,16 +897,10 @@ impl Worker {
         let (old_exam, old) = (sites::exam(&self.cfg), sites::targets(&self.cfg));
         self.cfg.sites = list;
         self.save();
-        let new = sites::targets(&self.cfg);
-        // A running engine may still know the IP addresses of a name that was taken out.
-        let covered = SuffixSet::new(&new);
-        if sites::exam(&self.cfg) != old_exam || !old.iter().all(|t| covered.matches(t)) {
-            self.restart = true;
+        if self.held().is_some() {
+            self.go_live();
+        } else if sites::exam(&self.cfg) != old_exam || !covers(&sites::targets(&self.cfg), &old) {
             self.comparison = None;
-        } else if new != old {
-            if let Some(sup) = &self.sup {
-                sup.set_targets(new);
-            }
         }
     }
 
@@ -624,7 +929,8 @@ impl Worker {
                     let new = site.discovery_candidates().len() - before;
                     tracing::info!("a site named {new} more addresses for review");
                     self.save();
-                    if wanted && self.note != Some(Note::NotSaved) {
+                    self.go_live();
+                    if wanted && !matches!(self.note, Some(Note::NotSaved | Note::Settings(_))) {
                         self.say(Note::Discovered(new));
                     }
                 }
@@ -644,11 +950,13 @@ impl Worker {
         if !self.sup.as_ref().is_some_and(settled) {
             return;
         }
+        // Not one that the connection does not have yet.
+        let waiting = self.waiting().sites;
         let next = self
             .cfg
             .sites
             .iter()
-            .filter(|s| s.any_on())
+            .filter(|s| s.any_on() && !waiting.contains(&s.id()))
             .filter_map(|s| s.to_scan().map(|name| (s.id(), name.to_owned())))
             .find(|(id, _)| !self.asked.contains(id));
         if let Some((id, host)) = next {
@@ -674,7 +982,7 @@ impl Worker {
 
     /// One step towards what is wanted.
     fn step(&mut self) {
-        if let Some((job, _)) = self.job.take_if(|(_, cancel)| cancel.load(Ordering::SeqCst)) {
+        if let Some((job, _)) = self.job.take_if(|(_, ticket)| ticket.cancelled()) {
             self.last_method = None;
             self.say(job.cancelled());
         }
@@ -686,7 +994,7 @@ impl Worker {
             if self.job.is_some() || self.restart || !self.want {
                 self.stop(self.want && self.job.is_none());
             }
-        } else if let Some((job, cancel)) = self.job.take() {
+        } else if let Some((job, ticket)) = self.job.take() {
             // A lost connection stays one: the job does not turn it into "never connected".
             let before = if self.phase == Phase::InternetLost {
                 Phase::InternetLost
@@ -694,16 +1002,22 @@ impl Worker {
                 Phase::Off
             };
             match job {
-                Job::Report => self.run_diag(&cancel),
-                Job::Test => self.run_test(&cancel),
+                Job::Report => self.run_diag(&ticket.0.cancel),
+                Job::Test => self.run_test(&ticket.0.cancel),
             }
+            // Before the panel hears that it is over and offers the buttons again.
+            drop(ticket);
             self.shown = None;
             self.phase = before;
             self.last_method = None;
         } else {
-            self.restart = false;
+            let fresh = std::mem::take(&mut self.restart);
+            if !self.want {
+                self.let_go();
+                self.applying = None;
+            }
             if self.want {
-                self.connect();
+                self.connect(fresh);
             } else if self.phase != Phase::InternetLost {
                 // Also when the wish changed during the stop for a restart.
                 self.phase = Phase::Off;
@@ -711,15 +1025,24 @@ impl Worker {
         }
     }
 
-    fn connect(&mut self) {
+    /// `fresh`: with the settings of now. Otherwise a connection that was only interrupted comes back
+    /// as it was.
+    fn connect(&mut self, fresh: bool) {
+        let mut cfg = self.applied.take().filter(|_| !fresh).unwrap_or_else(|| self.cfg.clone());
+        if let Some(sites) = self.keep_sites.take().filter(|_| fresh) {
+            cfg.sites = sites;
+        }
         tracing::info!(
             "connect: mode={:?} method={:?} secure_dns={}",
-            self.cfg.mode,
-            self.cfg.strategy,
-            self.cfg.dns != DnsChoice::Off
+            cfg.mode,
+            cfg.strategy,
+            cfg.dns != DnsChoice::Off
         );
-        let (deps, targets) = (self.backend.start)(&self.cfg);
-        self.sup = Some(Supervisor::start(deps, self.cfg.clone(), targets));
+        let (deps, targets) = (self.backend.start)(&cfg);
+        self.sup = Some(Supervisor::start(deps, cfg.clone(), targets));
+        self.applied = Some(cfg);
+        // The list may have been edited on the way here.
+        self.go_live();
         self.phase = Phase::Off;
     }
 
@@ -736,8 +1059,12 @@ impl Worker {
                 _ => Phase::Stopping { restart },
             };
             self.refresh();
+            self.last_dns = sup.dns_seen();
             sup.stop();
             tracing::info!("disconnected");
+            if !self.want {
+                self.let_go();
+            }
         }
         // Otherwise the next step changes the phase by itself.
         if !restart && self.job.is_none() {
@@ -756,10 +1083,11 @@ impl Worker {
                 ..base.clone()
             })));
         };
-        match (self.backend.compare)(&self.cfg, self.last_method, cancel, &mut progress) {
+        match (self.backend.compare)(self.in_use(), self.last_method, cancel, &mut progress) {
             Some(c) => {
                 tracing::info!("connection test finished");
                 self.comparison = Some(Arc::new(c));
+                self.worked = false;
                 self.say(Note::TestDone);
             }
             None => {
@@ -784,7 +1112,7 @@ impl Worker {
                 ..base.clone()
             })));
         };
-        let result = (self.backend.diag)(&self.cfg, cancel.clone(), &mut progress);
+        let result = (self.backend.diag)(self.in_use(), self.last_dns, cancel.clone(), &mut progress);
         if cancel.load(Ordering::SeqCst) {
             self.say(Note::ReportCancelled);
             tracing::info!("diagnostics cancelled");
@@ -804,7 +1132,11 @@ impl Worker {
 
     fn view(&self) -> View {
         let status = self.sup.as_ref().map(Supervisor::status);
+        let waiting = self.waiting();
         View {
+            used: self.held().filter(|_| waiting.count() > 0).map(|c| (c.network_settings(), c.sites.clone())),
+            waiting,
+            applying: self.applying.is_some(),
             phase: status
                 .as_ref()
                 .map_or_else(|| self.phase.clone(), |s| Phase::On(s.state.clone())),
@@ -828,9 +1160,10 @@ impl Worker {
                 .filter(|s| s.wanted)
                 .map(|s| s.site.clone()),
             autostart: self.autostart,
+            autostart_taken: self.autostart_taken,
             strategy: status.and_then(|s| s.strategy),
             runtime: self.sup.as_ref().map_or_else(
-                || RuntimeStatus::inactive(self.cfg.dns != DnsChoice::Off),
+                || RuntimeStatus::inactive(self.in_use().dns != DnsChoice::Off),
                 Supervisor::runtime_status,
             ),
             comparison: self.comparison.clone(),
@@ -848,11 +1181,33 @@ impl Worker {
     /// Tell the UI, but only when something it shows has changed.
     fn refresh(&mut self) {
         let view = self.view();
+        self.worked |= matches!(view.phase, Phase::On(State::Active | State::NotBlocked));
         if self.shown.as_ref() != Some(&view) {
             (self.on_event)(Event::Changed(Box::new(view.clone())));
             self.shown = Some(view);
         }
     }
+}
+
+/// Are all of these names covered by `targets`?
+fn covers(targets: &[String], names: &[String]) -> bool {
+    let covered = SuffixSet::new(targets);
+    names.iter().all(|t| covered.matches(t))
+}
+
+/// Must the connection be made anew for this change of a site? Not for more addresses. But a running
+/// engine may still know the IP addresses of a name that was taken out, and Auto judges by the list.
+fn needs_reconnect(old: Option<&Site>, new: Option<&Site>) -> bool {
+    if old == new {
+        return false;
+    }
+    let only = |site: Option<&Site>| Config {
+        mode: Mode::Targeted,
+        sites: site.cloned().into_iter().collect(),
+        ..Config::default()
+    };
+    let (old, new) = (only(old), only(new));
+    sites::exam(&old) != sites::exam(&new) || !covers(&sites::targets(&new), &sites::targets(&old))
 }
 
 fn valid_dns(choice: &DnsChoice) -> bool {
@@ -912,6 +1267,16 @@ mod tests {
             }
         }
 
+        fn until_waiting(&self, n: usize) -> View {
+            match self.until(
+                &format!("{n} changes that wait"),
+                |e| matches!(e, Event::Changed(v) if v.waiting.count() == n),
+            ) {
+                Event::Changed(v) => *v,
+                _ => unreachable!(),
+            }
+        }
+
         fn until_phase(&self, p: Phase) -> View {
             match self.until(
                 &format!("{p:?}"),
@@ -942,6 +1307,7 @@ mod tests {
         r.ctl.send(Cmd::Connect);
         r.until_phase(Phase::On(State::Active));
         r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::Apply);
         r.until_phase(Phase::Stopping { restart: true });
         let v = r.until_phase(Phase::On(State::Active));
         assert_eq!(v.network.mode, Mode::General);
@@ -963,6 +1329,7 @@ mod tests {
         settings.dns = DnsChoice::Off;
         settings.quic_block = false;
         r.ctl.send(Cmd::SetNetworkSettings(settings.clone()));
+        r.ctl.send(Cmd::Apply);
         r.until_phase(Phase::Stopping { restart: true });
         let v = r.until_phase(Phase::On(State::Active));
         assert_eq!(v.network, settings);
@@ -1110,6 +1477,7 @@ mod tests {
         r.ctl.send(Cmd::Connect);
         r.until_phase(Phase::On(State::Active));
         r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::Apply);
         r.until_phase(Phase::Stopping { restart: true });
         r.ctl.send(Cmd::Disconnect);
         r.until_phase(Phase::Off);
@@ -1153,8 +1521,8 @@ mod tests {
         r.world.edit(|w| w.probe_time = Duration::from_millis(300));
         let mut sites = crate::sites::prefilled();
         crate::sites::add(&mut sites, "a.example").unwrap();
-        // Exit right behind it must not lose the change.
         r.ctl.send(Cmd::SetSites(sites.clone()));
+        r.ctl.send(Cmd::Apply);
         r.until_phase(Phase::Stopping { restart: true });
         let v = r.until(
             "searching",
@@ -1167,6 +1535,7 @@ mod tests {
         let v = r.until_phase(Phase::On(State::Active));
         assert_eq!(v.results.len(), 7, "one result per site");
         assert_eq!(v.sites, sites);
+        // Exit right behind it must not lose the change.
         r.ctl.send(Cmd::SetSites(Vec::new()));
         r.ctl.send(Cmd::Exit);
         r.until("stopped", |e| *e == Event::Stopped);
@@ -1231,9 +1600,197 @@ mod tests {
         r.until_phase(Phase::On(State::Active));
         sites[0].remove_address("extra.example").unwrap();
         r.ctl.send(Cmd::SetSites(sites));
+        let v = r.until_waiting(1);
+        assert_eq!(v.waiting.sites, [v.sites[0].id()]);
+        assert!(r.world.targets().iter().any(|t| t == "extra.example"), "still in use");
+        r.ctl.send(Cmd::Apply);
         r.until_phase(Phase::Stopping { restart: true });
         r.until_phase(Phase::On(State::Active));
         assert!(!r.world.targets().iter().any(|t| t == "extra.example"));
+    }
+
+    #[test]
+    fn changes_wait_and_are_applied_with_one_new_connection() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Connect);
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.waiting.count(), v.used), (0, None));
+        let before = v.network.clone();
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::SetDns(DnsChoice::Off));
+        let mut sites = v.sites.clone();
+        sites[1].set_enabled(false);
+        r.ctl.send(Cmd::SetSites(sites.clone()));
+        let v = r.until_waiting(3);
+        assert_eq!(v.phase, Phase::On(State::Active));
+        assert!(v.waiting.mode && v.waiting.dns && !v.waiting.method);
+        assert_eq!(v.waiting.sites, [sites[1].id()]);
+        assert_eq!(v.running().network, before, "what is said about the connection goes by what is in use");
+        assert!(v.running().sites[1].enabled() && !v.sites[1].enabled());
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(r.world.starts(), 1, "nothing happens by itself");
+        // Saved already, for the next connection.
+        assert_eq!(Config::load_or_default(&r.config).mode, Mode::General);
+        // Back to what it was: nothing waits for that any more.
+        r.ctl.send(Cmd::SetMode(Mode::Targeted));
+        r.until_waiting(2);
+        r.ctl.send(Cmd::Apply);
+        let v = r.until_phase(Phase::Stopping { restart: true });
+        assert!(v.applying);
+        let Event::Changed(v) = r.until("applied", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::Applied(2)))) else {
+            unreachable!()
+        };
+        assert_eq!((v.phase, v.waiting.count(), v.applying), (Phase::On(State::Active), 0, false));
+        assert_eq!((v.network.dns, v.results.len()), (DnsChoice::Off, sites.len() - 1));
+        assert_eq!(r.world.starts(), 2);
+        // Nothing waits, so there is nothing to apply.
+        r.ctl.send(Cmd::Apply);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(r.world.starts(), 2);
+    }
+
+    #[test]
+    fn discard_goes_back_to_what_is_in_use() {
+        let r = rig(|_| {});
+        let mut sites = sites::prefilled();
+        sites::add(&mut sites, "a.example").unwrap();
+        r.ctl.send(Cmd::SetSites(sites.clone()));
+        r.ctl.send(Cmd::Connect);
+        let v = r.until_phase(Phase::On(State::Active));
+        let (before, used) = (v.sites.clone(), v.network.clone());
+        // One switched, one removed, one added; and an address that needs no new connection.
+        let mut edited = before.clone();
+        edited[3].set_enabled(false);
+        edited[4].add_manual_address("extra.example").unwrap();
+        let gone = edited.remove(1);
+        sites::add(&mut edited, "b.example").unwrap();
+        r.ctl.send(Cmd::SetMethod(StrategyChoice::Manual(StrategyId::Split1)));
+        r.ctl.send(Cmd::SetSites(edited));
+        let v = r.until_waiting(4);
+        assert!(v.waiting.sites.contains(&gone.id()) && v.waiting.method);
+        wait_target(&r, "extra.example");
+        r.ctl.send(Cmd::Discard);
+        let v = r.until_waiting(0);
+        assert_eq!(v.network, used);
+        let ids = |list: &[Site]| list.iter().map(|s| (s.id(), s.enabled())).collect::<Vec<_>>();
+        assert_eq!(ids(&v.sites), ids(&before));
+        assert!(sites::targets(&Config { sites: v.sites.clone(), ..Config::default() }).iter().any(|t| t == "extra.example"));
+        assert_eq!((r.world.starts(), v.phase), (1, Phase::On(State::Active)));
+        assert_eq!(Config::load_or_default(&r.config).network_settings(), used);
+        // Without a connection there is nothing to wait for, and nothing to go back to.
+        r.ctl.send(Cmd::Disconnect);
+        r.until_phase(Phase::Off);
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::Discard);
+        r.ctl.send(Cmd::Connect);
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.network.mode, v.waiting.count()), (Mode::General, 0));
+    }
+
+    /// Otherwise a look at the connection would change it.
+    #[test]
+    fn a_test_does_not_apply_what_waits() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::SetDns(DnsChoice::Off));
+        r.until_waiting(1);
+        r.ctl.send(Cmd::Test);
+        r.until("the test", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::TestDone)));
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.waiting.count(), v.network.dns.clone()), (1, DnsChoice::Off));
+        assert_ne!(v.runtime.dns, monitor::DnsActivity::Off, "Secure DNS is still in use");
+        // A new connection by hand takes it over.
+        r.ctl.send(Cmd::Disconnect);
+        r.until_phase(Phase::Off);
+        r.ctl.send(Cmd::Connect);
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.waiting.count(), v.runtime.dns), (0, monitor::DnsActivity::Off));
+    }
+
+    /// What was added to a site since is no part of what is taken back.
+    #[test]
+    fn discard_keeps_what_did_not_wait() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Connect);
+        let mut list = r.until_phase(Phase::On(State::Active)).sites;
+        let shut = list[0].addresses().into_iter().find(|a| a.on && a.removable).unwrap().host;
+        let taken = list[0].addresses().into_iter().rfind(|a| a.on && a.removable).unwrap().host;
+        assert_ne!(shut, taken);
+        list[0].set_enabled(false);
+        list[0].switch(&shut, false);
+        list[0].remove_address(&taken).unwrap();
+        r.ctl.send(Cmd::SetSites(list.clone()));
+        r.until_waiting(1);
+        list[0].add_manual_address("kept.example").unwrap();
+        list[0].set_label("Mine");
+        r.ctl.send(Cmd::SetSites(list));
+        r.ctl.send(Cmd::Discard);
+        let v = r.until_waiting(0);
+        let site = &v.sites[0];
+        let on = |h: &str| site.addresses().iter().any(|a| a.host == h && a.on);
+        assert!(site.enabled() && on(&shut) && on(&taken) && on("kept.example"));
+        assert_eq!((site.title(), site.removed_count()), ("Mine", 0));
+        wait_target(&r, "kept.example");
+        assert_eq!(r.world.starts(), 1);
+    }
+
+    #[test]
+    fn a_profile_does_not_apply_the_sites_that_wait() {
+        let r = rig(|w| w.stop_time = Duration::from_millis(300));
+        r.ctl.send(Cmd::CreateProfile("Mobile".into()));
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::SaveProfile);
+        r.ctl.send(Cmd::UseProfile("Default".into()));
+        r.ctl.send(Cmd::Connect);
+        let mut list = r.until_phase(Phase::On(State::Active)).sites;
+        list[0].set_enabled(false);
+        r.ctl.send(Cmd::SetSites(list));
+        r.until_waiting(1);
+        r.ctl.send(Cmd::UseProfile("Mobile".into()));
+        let v = r.until_phase(Phase::Stopping { restart: true });
+        assert_eq!(v.waiting.count(), 0, "nothing to apply or discard on the way");
+        // So this does nothing.
+        r.ctl.send(Cmd::Discard);
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.network.mode, v.waiting.count(), v.results.len()), (Mode::General, 1, 6));
+        assert!(!v.sites[0].enabled());
+        r.ctl.send(Cmd::Apply);
+        r.until_phase(Phase::Stopping { restart: true });
+        assert_eq!(r.until_phase(Phase::On(State::Active)).results.len(), 5);
+    }
+
+    #[test]
+    fn a_test_result_does_not_outlive_the_settings_it_is_about() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::Test);
+        r.until("the test", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::TestDone)));
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::SetDns(DnsChoice::Off));
+        assert!(r.until_waiting(1).comparison.is_some(), "the connection is still the one that was tested");
+        r.ctl.send(Cmd::Disconnect);
+        assert!(r.until_phase(Phase::Off).comparison.is_none());
+    }
+
+    #[test]
+    fn a_profile_is_used_at_once_whatever_waits() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::CreateProfile("Mobile".into()));
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::SaveProfile);
+        r.ctl.send(Cmd::UseProfile("Default".into()));
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        // The same by hand first: the settings do not change with the profile any more.
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        r.until_waiting(1);
+        r.ctl.send(Cmd::UseProfile("Mobile".into()));
+        r.until_phase(Phase::Stopping { restart: true });
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.active_profile.as_str(), v.network.mode, v.waiting.count()), ("Mobile", Mode::General, 0));
+        assert_eq!(r.world.starts(), 2);
     }
 
     #[test]
@@ -1291,12 +1848,55 @@ mod tests {
         );
         r.ctl.send(Cmd::SetAutostart(false));
         r.until("off", |e| matches!(e, Event::Changed(v) if !v.autostart));
+        // Windows neither changes it nor says how it is: what was true stays.
+        r.ctl.send(Cmd::SetAutostart(true));
+        r.until("on", |e| matches!(e, Event::Changed(v) if v.autostart));
+        r.world.edit(|w| (w.autostart_fails, w.autostart_unknown) = (true, true));
+        r.ctl.send(Cmd::SetAutostart(false));
+        r.until("still on", |e| {
+            matches!(e, Event::Changed(v) if v.note == Some(Note::AutostartFailed) && v.autostart && v.autostart_taken == 3)
+        });
+        r.world.edit(|w| (w.autostart_fails, w.autostart_unknown) = (false, false));
+        r.ctl.send(Cmd::SetAutostart(false));
+        r.until("off again", |e| matches!(e, Event::Changed(v) if !v.autostart));
         r.world.edit(|w| w.autostart_fails = true);
         r.ctl.send(Cmd::SetAutostart(true));
         r.until(
             "the failure",
             |e| matches!(e, Event::Changed(v) if !v.autostart && v.note == Some(Note::AutostartFailed)),
         );
+        r.world.edit(|w| {
+            w.autostart_fails = false;
+            w.not_installed = true;
+        });
+        r.ctl.send(Cmd::SetAutostart(true));
+        r.until(
+            "the refusal",
+            |e| matches!(e, Event::Changed(v) if !v.autostart && v.note == Some(Note::NotInstalled)),
+        );
+    }
+
+    #[test]
+    fn autostart_is_asked_again_when_windows_did_not_say_at_the_start() {
+        let r = rig(|w| (w.autostart, w.autostart_unknown) = (true, true));
+        r.until("not known", |e| matches!(e, Event::Changed(v) if !v.autostart));
+        r.world.edit(|w| w.autostart_unknown = false);
+        r.until("on after all", |e| matches!(e, Event::Changed(v) if v.autostart));
+    }
+
+    /// The connection that worked since says more than the test before it.
+    #[test]
+    fn a_test_that_could_not_start_the_engine_is_forgotten_after_a_connection() {
+        let r = rig(|w| w.start_error = Some(1275));
+        r.ctl.send(Cmd::Test);
+        let failed = |v: &View| v.comparison.as_ref().is_some_and(|c| c.engine_error.is_some());
+        r.until("the failed test", |e| matches!(e, Event::Changed(v) if v.phase == Phase::Off && failed(v)));
+        r.world.edit(|w| w.start_error = None);
+        r.ctl.send(Cmd::Connect);
+        // It is still there to be read.
+        assert!(failed(&r.until_phase(Phase::On(State::Active))));
+        r.ctl.send(Cmd::Disconnect);
+        assert!(r.until_phase(Phase::Off).comparison.is_none());
     }
 
     #[test]
@@ -1366,8 +1966,10 @@ mod tests {
         assert_eq!((open(Stage::PassThrough), open(Stage::DnsOnly), open(Stage::DnsDpi)), (0, 0, 6));
         // The one of the app, the one of the test, and the app's again.
         assert_eq!((r.world.starts(), r.world.engines()), (3, 1));
-        // A choice it depends on makes it old.
+        // A choice it depends on makes it old, once it is in use.
         r.ctl.send(Cmd::SetMode(Mode::General));
+        assert!(r.until_waiting(1).comparison.is_some());
+        r.ctl.send(Cmd::Apply);
         r.until("no old result", |e| matches!(e, Event::Changed(v) if v.comparison.is_none()));
     }
 
@@ -1415,8 +2017,52 @@ mod tests {
     }
 
     #[test]
+    fn a_second_request_does_not_cancel_the_first() {
+        // Both before the worker has said anything.
+        for (first, second) in [(Cmd::Test, Cmd::Diagnose), (Cmd::Diagnose, Cmd::Test)] {
+            let r = rig(|w| w.probe_time = Duration::from_millis(20));
+            let test = first == Cmd::Test;
+            assert!(r.ctl.send(first));
+            assert!(r.ctl.send(second.clone()));
+            assert!(r.ctl.send(second.clone()));
+            let mut reports = 0;
+            let done = if test { Note::TestDone } else { Note::ReportSaved };
+            r.until("the first one to end", |e| {
+                reports += usize::from(matches!(e, Event::Report(_)));
+                if let Event::Changed(v) = e {
+                    assert!(!matches!(v.note, Some(Note::TestCancelled | Note::ReportCancelled)));
+                    let other = if test {
+                        matches!(v.phase, Phase::Diag { .. })
+                    } else {
+                        matches!(v.phase, Phase::Testing(_))
+                    };
+                    assert!(!other, "{:?}", v.phase);
+                }
+                matches!(e, Event::Changed(v) if v.note == Some(done.clone()))
+            });
+            assert_eq!(reports, usize::from(!test));
+            // The panel offers the buttons again now, and they work.
+            assert!(r.ctl.send(second));
+            let done = if test { Note::ReportSaved } else { Note::TestDone };
+            r.until("the second one", |e| matches!(e, Event::Changed(v) if v.note == Some(done.clone())));
+        }
+    }
+
+    #[test]
+    fn cancel_works_before_the_job_has_begun_and_a_new_one_may_follow() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Test);
+        r.ctl.cancel_diag();
+        r.ctl.send(Cmd::Diagnose);
+        r.until("the report", |e| {
+            assert!(!matches!(e, Event::Changed(v) if v.note == Some(Note::TestDone)));
+            matches!(e, Event::Report(_))
+        });
+    }
+
+    #[test]
     fn a_test_does_not_hide_that_the_internet_was_lost() {
-        let r = rig(|w| w.offline = true);
+        let r = rig(|w| (w.offline, w.hurry) = (true, 500));
         r.ctl.send(Cmd::Connect);
         r.until_phase(Phase::InternetLost);
         r.ctl.send(Cmd::Test);
@@ -1479,6 +2125,34 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_cannot_be_read_are_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = World::new(Duration::ZERO).backend(dir.path());
+        let path = backend.config_path.clone();
+        Config { mode: Mode::General, ..Config::default() }.save(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let ctl = Controller::start(backend, move |e| drop(tx.send(e))).unwrap();
+        drop(held);
+        let told = |rx: &mpsc::Receiver<Event>| {
+            while let Ok(e) = rx.recv_timeout(Duration::from_secs(10)) {
+                if matches!(e, Event::Changed(v) if v.note == Some(Note::Settings(Trouble::Unread))) {
+                    return;
+                }
+            }
+            panic!("the user was not told");
+        };
+        told(&rx);
+        ctl.send(Cmd::SetTheme(ThemeChoice::Paper));
+        told(&rx);
+        ctl.send(Cmd::Exit);
+        while rx.recv().is_ok_and(|e| e != Event::Stopped) {}
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
     fn a_driver_error_is_shown_and_retry_recovers() {
         let r = rig(|w| w.start_error = Some(1275));
         r.ctl.send(Cmd::Connect);
@@ -1500,14 +2174,41 @@ mod tests {
             |e| matches!(e, Event::Changed(v) if matches!(v.runtime.dns, monitor::DnsActivity::Failed { .. })),
         );
         r.ctl.send(Cmd::SetDns(DnsChoice::Off));
+        r.ctl.send(Cmd::Apply);
+        r.until_phase(Phase::Stopping { restart: true });
         let v = r.until_phase(Phase::On(State::Active));
         assert_eq!(v.runtime.dns, monitor::DnsActivity::Off);
     }
 
     #[test]
-    fn offline_stops_and_requires_connect_again() {
-        let r = rig(|w| w.offline = true);
+    fn a_report_after_a_lost_connection_has_no_older_lookups() {
+        let r = rig(|w| w.hurry = 500);
+        let report = || {
+            r.ctl.send(Cmd::Diagnose);
+            match r.until("the report", |e| matches!(e, Event::Report(_))) {
+                Event::Report(path) => std::fs::read_to_string(path).unwrap(),
+                _ => unreachable!(),
+            }
+        };
         r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        // What a connection that ends by itself has seen is in the report.
+        r.ctl.send(Cmd::Disconnect);
+        r.until_phase(Phase::Off);
+        assert!(!report().contains("Last connection: none"));
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.world.edit(|w| w.offline = true);
+        r.until_phase(Phase::InternetLost);
+        assert!(report().contains("Last connection: none"));
+    }
+
+    #[test]
+    fn offline_stops_and_requires_connect_again() {
+        let r = rig(|w| (w.offline, w.hurry) = (true, 500));
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Waiting));
+        assert_eq!(r.world.engines(), 0);
         let v = r.until_phase(Phase::InternetLost);
         assert_eq!(v.runtime.packets, monitor::PacketActivity::Stopped);
         assert_eq!(r.world.engines(), 0);

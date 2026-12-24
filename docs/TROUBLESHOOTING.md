@@ -1,6 +1,20 @@
 # Troubleshooting
 
-First look at what the panel says, then run **Advanced → Test**. **Open logs** is on the same page. If you ask for help, send the file made by **Full diagnostics** there: names and addresses of your PC are masked in it. **Copy summary** copies a short summary without the names of the sites you added.
+First look at what the panel says, then run **Advanced → Test**. **Open logs** is on the same page. If you ask for help, send the file made by **Full diagnostics** there: names and addresses of your PC are masked in it. **Copy summary** copies a short summary without the names of the sites you added. Both carry a random report code, which only shows that two reports come from the same PC.
+
+## Is it a block, or my Internet?
+Run the connection test. The line **Your Internet** is measured without the app:
+
+| It says | Meaning |
+|---|---|
+| Works | The connection is fine. Sites that do not open are probably blocked |
+| Problem | Nothing answers, many tries fail, or your DNS server does not answer. No DPI method helps with that; restart the router or ask your provider. If only DNS fails, **Secure DNS** may help |
+| Not clear | A VPN or another DPI tool is running, a few tries failed, or the connection is slow or uneven. Close such programs and test again |
+
+A router that does not answer a ping is normal and is not counted as a fault.
+
+## "Ready · No lookups seen"
+Secure DNS works, but no lookup has reached it although there is traffic. Windows or a browser may be using encrypted DNS of its own, or another program answers the lookups. If your sites open, nothing needs to be done. If they do not, switch that other encrypted DNS off (Windows: **Settings → Network & internet → your connection → DNS server assignment**) and connect again.
 
 ## "Connection failed"
 The code is the Windows error code of the network driver (WinDivert).
@@ -45,6 +59,8 @@ Open **Advanced → Sites**: each site shows how it did.
 
 ## "Secure DNS unavailable"
 **Starting** means the encrypted resolver is still being checked, **Ready** shows the verified provider and the check latency, and **Re-checking** means the provider changed. An unreachable provider is reported after its check fails. When all permitted providers fail, lookups go to the system resolver while the app periodically retries encrypted DNS. You can select **Auto** to try the built-in providers and remember a working choice for your network.
+
+With **Auto** the provider can change about a minute after connecting. The app then has compared the three providers in three short rounds: more open sites count first, then a clearly shorter connection time. The log says why it changed. The comparison is skipped while a site list has no steady result, without a recognisable router (some mobile connections and VPNs), and when a provider was chosen by hand.
 
 ## "Disconnected · Internet connection lost"
 The app stopped DPI and DNS interception after repeated checks with interception removed found no working connection. Once Internet access returns, press **Connect** again. If an ISP or method fails while ordinary traffic is reachable, automatic strategy recovery continues.

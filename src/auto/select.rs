@@ -5,7 +5,7 @@
 //!
 //! The sites come from the user's list, so their names are private: log lines carry counts only.
 
-use crate::auto::cache::{now_secs, Cache, Entry};
+use crate::auto::cache::{age_secs, Cache, Entry};
 use crate::auto::probe::{
     answering, check_full, control_list, Baseline, Checked, ProbeVerdict, Prober,
 };
@@ -177,6 +177,12 @@ pub struct Ask<'a> {
     pub settle: Duration,
     /// Measure everything anew; the cached strategy is only the first one to try.
     pub fresh: bool,
+    /// Look at these sites only; `None` for every enabled one.
+    pub only: Option<&'a [sites::Exam]>,
+    /// Unix seconds.
+    pub now: u64,
+    /// Is the PC still on the network `netid`? Asked before a result is stored for it.
+    pub same_network: &'a dyn Fn() -> bool,
 }
 
 impl Ask<'_> {
@@ -190,7 +196,8 @@ impl Ask<'_> {
 
     /// The sites to look at, nothing known about them yet.
     fn sites(&self) -> Vec<SiteResult> {
-        sites::exam(self.cfg)
+        self.only
+            .map_or_else(|| sites::exam(self.cfg), <[_]>::to_vec)
             .into_iter()
             .map(|e| SiteResult {
                 id: Some(e.id),
@@ -328,6 +335,8 @@ enum Attempt {
     /// It opens sites or some of their blocked members, and breaks nothing.
     Opens {
         score: (usize, usize, usize),
+        /// Every blocked host opens that can be reached at all: no other strategy does better.
+        full: bool,
         sites: Vec<SiteResult>,
     },
     /// It breaks ordinary traffic or a host that opens without it.
@@ -426,8 +435,13 @@ where
             score.2 += helped;
         }
     }
+    let full = sites
+        .iter()
+        .filter(|base| base.has_blocked_host())
+        .all(|base| base.hosts.iter().all(|h| is_ok(h) || base.unjudged_hosts.contains(h)));
     Attempt::Opens {
         score,
+        full,
         sites: found,
     }
 }
@@ -469,7 +483,7 @@ where
     // 1. Cached strategy, no baseline.
     let cached: Option<Entry> = cacheable.then(|| cache.get(netid).cloned()).flatten();
     if let Some(e) = cached.as_ref().filter(|e| {
-        let old = now_secs().saturating_sub(e.searched_at) >= TRY_AGAIN_SECS;
+        let old = age_secs(ask.now, e.searched_at) >= TRY_AGAIN_SECS;
         !ask.fresh && e.list == list_id && (e.complete || !old)
     }) {
         let mut sites = listed;
@@ -487,8 +501,10 @@ where
             }
             if c.verdict == ProbeVerdict::Works && !ask.cancelled() {
                 tracing::info!("cached strategy {s} still works");
-                cache.verified(netid, ask.isp.trusted_asn(), now_secs());
-                save(cache);
+                if (ask.same_network)() {
+                    cache.verified(netid, ask.isp.https_asn(), ask.now);
+                    save(cache);
+                }
                 return Selection {
                     outcome: SelectOutcome::Chosen(s),
                     sites,
@@ -544,6 +560,7 @@ where
         match result {
             Attempt::Opens {
                 score,
+                full,
                 sites: found,
             } => {
                 tracing::info!(
@@ -551,7 +568,6 @@ where
                     score.0,
                     score.1
                 );
-                let full = score.0 == exam;
                 if score.1 > 0 && best.as_ref().is_none_or(|old| score > old.score) {
                     best = Some(Candidate {
                         strategy: c,
@@ -586,7 +602,7 @@ where
         engine.set_strategy(s);
     }
     engine.set_paused(false);
-    if cacheable && cache.put(netid, entry_of(s, ask.isp, list_id, &sites)) {
+    if cacheable && (ask.same_network)() && cache.put(netid, entry_of(s, ask, list_id, &sites)) {
         save(cache);
     }
     Selection {
@@ -619,6 +635,7 @@ where
         Attempt::Opens {
             score,
             sites: found,
+            ..
         } if score.1 > 0 || (!blocked && nothing_blocked(&found)) => {
             (SelectOutcome::Chosen(strategy), found)
         }
@@ -640,22 +657,22 @@ fn list_id(sites: &[SiteResult], ask: &Ask<'_>) -> String {
     let mut targets = crate::sites::targets(cfg);
     targets.sort();
     let settings = format!(
-        "{:?} {:?} {:?} {} {} {:?} {:?} {:?}",
+        "{:?} {:?} {:?} {} {} {:?} {:?}",
         cfg.mode,
         cfg.dns,
         cfg.isp,
         cfg.quic_block,
         cfg.udp_fake,
         control_list(cfg),
-        targets,
-        ask.isp.known
+        targets
     );
-    let hash = Sha256::digest(format!("v3\n{settings}\n{}", hosts.join("\n")).as_bytes());
+    // Not what the look at the provider found: it can fail, and the list is still the same.
+    let hash = Sha256::digest(format!("v4\n{settings}\n{}", hosts.join("\n")).as_bytes());
     hash.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-fn entry_of(strategy: StrategyId, isp: &IspInfo, list: String, sites: &[SiteResult]) -> Entry {
-    let now = now_secs();
+fn entry_of(strategy: StrategyId, ask: &Ask<'_>, list: String, sites: &[SiteResult]) -> Entry {
+    let now = ask.now;
     Entry {
         searched_at: now,
         complete: sites
@@ -663,7 +680,7 @@ fn entry_of(strategy: StrategyId, isp: &IspInfo, list: String, sites: &[SiteResu
             .all(|s| matches!(s.state, SiteState::Open | SiteState::Opened)),
         list,
         sites: sites.to_vec(),
-        ..Entry::of(strategy, isp.trusted_asn(), now)
+        ..Entry::of(strategy, ask.isp.https_asn(), now)
     }
 }
 
@@ -896,6 +913,9 @@ mod tests {
             cancel,
             settle: Duration::ZERO,
             fresh: false,
+            only: None,
+            now: crate::auto::cache::now_secs(),
+            same_network: &|| true,
         }
     }
 
@@ -933,7 +953,7 @@ mod tests {
             asn: 13335,
             org: String::new(),
             known: Some(KnownIsp::Other),
-            trusted: true,
+            https_asn: true,
         }
     }
 
@@ -1411,8 +1431,49 @@ mod tests {
         assert_eq!(discord.open_hosts, ["discord.com"]);
         assert_eq!(discord.unjudged_hosts, ["gateway.discord.gg"]);
         assert!(!r.cache.get(NET).unwrap().complete);
+        // No other strategy could do better, so none was tried after it.
+        assert_eq!(r.w.lock().unwrap().set_strategy_calls.last(), Some(&Disorder));
+        assert!(r.w.lock().unwrap().set_strategy_calls.len() < candidate_order(None, None).len());
         let again = select(&cfg, net, r.cache);
         assert_eq!(again.sites, r.sites);
+    }
+
+    /// Run on `cache`; returns whether the cached strategy was taken without a new search.
+    fn recalled(cache: &mut Cache, isp: &IspInfo, now: u64, same_network: bool) -> bool {
+        let (cfg, cancel, w) = (Config::default(), AtomicBool::new(false), Shared::default());
+        let mut eng = MockEngine { w: w.clone(), cancel_after_sets: None };
+        let ask = Ask { now, same_network: &|| same_network, ..ask(&cfg, isp, NET, &cancel) };
+        let found = run(&mut eng, &MockProber { w: w.clone(), net: blocked(&[Disorder]) }, &ask, cache);
+        assert_eq!(found.outcome, SelectOutcome::Chosen(Disorder));
+        let searched = w.lock().unwrap().pause_calls.contains(&true);
+        !searched
+    }
+
+    #[test]
+    fn a_failed_look_at_the_provider_keeps_the_cache() {
+        let nobody = IspInfo { asn: 0, org: String::new(), known: None, https_asn: false };
+        let mut cache = remembers(Disorder);
+        assert!(recalled(&mut cache, &nobody, crate::auto::cache::now_secs(), true));
+    }
+
+    #[test]
+    fn a_result_is_not_stored_for_a_network_that_was_left() {
+        let mut cache = Cache::in_memory();
+        assert!(!recalled(&mut cache, &isp(), 5000, false));
+        assert_eq!(cache.get(NET), None);
+        assert!(!recalled(&mut cache, &isp(), 5000, true));
+        assert!(cache.get(NET).is_some());
+    }
+
+    #[test]
+    fn a_search_from_the_future_is_an_old_one() {
+        let mut cache = remembers(Disorder);
+        let mut entry = cache.get(NET).unwrap().clone();
+        (entry.complete, entry.searched_at) = (false, 10_000_000);
+        cache.put(NET, entry);
+        assert!(!recalled(&mut cache, &isp(), 9_000_000, true), "measured anew");
+        assert_eq!(cache.get(NET).unwrap().searched_at, 9_000_000);
+        assert!(recalled(&mut cache, &isp(), 9_000_100, true));
     }
 
     #[test]

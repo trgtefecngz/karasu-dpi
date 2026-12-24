@@ -46,15 +46,15 @@ pub struct IspInfo {
     /// Organisation name, already sanitised (no control characters, length capped).
     pub org: String,
     pub known: Option<KnownIsp>,
-    /// False when the data came from the secondary provider. Untrusted data may only be
+    /// False when the data came from the secondary provider. Such data may only be
     /// used to order strategies, nothing else (cache keys, network id, ...).
-    pub trusted: bool,
+    pub https_asn: bool,
 }
 
 impl IspInfo {
     /// The ASN, only when it may be used for anything beyond strategy ordering.
-    pub fn trusted_asn(&self) -> Option<u32> {
-        (self.trusted && self.asn != 0).then_some(self.asn)
+    pub fn https_asn(&self) -> Option<u32> {
+        (self.https_asn && self.asn != 0).then_some(self.asn)
     }
 }
 
@@ -97,7 +97,7 @@ impl KnownIsp {
     }
 
     /// Starting order for auto-select: the methods that opened blocked sites most often on this
-    /// provider, according to the testers' reports (`res/measured.txt`); with too few reports the
+    /// provider, according to the testers' reports (`res/measured.txt`); with too few PCs the
     /// same over all providers; without those the guess. The order only decides what is tried
     /// first, every method is still tried.
     pub fn preferred_order(&self) -> Vec<StrategyId> {
@@ -131,7 +131,9 @@ impl KnownIsp {
         use StrategyId::*;
         let head: &[StrategyId] = match self {
             KnownIsp::TurkTelekom => &[FakeTtlSplit, Disorder, SplitSni],
-            KnownIsp::Superonline | KnownIsp::Vodafone => &[Disorder, SplitSni, FakeTtl],
+            // Two reports, but from one PC: still a guess.
+            KnownIsp::Superonline => &[FakeTtl, FakeTtlSplit, Disorder, SplitSni],
+            KnownIsp::Vodafone => &[Disorder, SplitSni, FakeTtl],
             _ => &[],
         };
         let mut order: Vec<StrategyId> = head.to_vec();
@@ -145,8 +147,8 @@ impl KnownIsp {
 }
 
 const MEASURED: &str = include_str!("../../res/measured.txt");
-/// A site must have been tried in this many reports before the counts are believed.
-const MIN_REPORTS: u32 = 3;
+/// A site must have been tried on this many PCs before the counts are believed.
+const MIN_PCS: u32 = 3;
 
 /// One line of `res/measured.txt`. The site is kept in the file only: one box of a provider
 /// treats all blocked sites alike, and the counts per site can prove that wrong.
@@ -155,8 +157,8 @@ struct Measured {
     method: StrategyId,
     opened: u32,
     tried: u32,
-    /// Number of distinct diagnostics reports contributing to this row.
-    reports: u32,
+    /// Number of PCs whose reports contribute to this row.
+    pcs: u32,
 }
 
 fn measured(text: &str) -> Vec<Measured> {
@@ -164,15 +166,15 @@ fn measured(text: &str) -> Vec<Measured> {
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
-            let [isp, _site, method, opened, tried, reports] = w[..] else {
+            let [isp, _site, method, opened, tried, pcs] = w[..] else {
                 return None;
             };
-            let (opened, tried, reports) = (
+            let (opened, tried, pcs) = (
                 opened.parse().ok()?,
                 tried.parse().ok()?,
-                reports.parse().ok()?,
+                pcs.parse().ok()?,
             );
-            if opened > tried || reports > tried {
+            if opened > tried || pcs > tried {
                 return None;
             }
             Some(Measured {
@@ -180,14 +182,14 @@ fn measured(text: &str) -> Vec<Measured> {
                 method: method.parse().ok()?,
                 opened,
                 tried,
-                reports,
+                pcs,
             })
         })
         .collect()
 }
 
 fn enough(rows: &[&Measured]) -> bool {
-    rows.iter().any(|m| m.reports >= MIN_REPORTS)
+    rows.iter().any(|m| m.pcs >= MIN_PCS)
 }
 
 /// Remove control characters and bidi overrides, collapse nothing else, cap the length.
@@ -291,12 +293,12 @@ fn fetch_capped(client: &Client, url: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn info_from(asn: u32, org: String, trusted: bool) -> IspInfo {
+fn info_from(asn: u32, org: String, https_asn: bool) -> IspInfo {
     IspInfo {
         asn,
         org,
         known: Some(KnownIsp::from_asn(asn)),
-        trusted,
+        https_asn,
     }
 }
 
@@ -336,7 +338,7 @@ pub(crate) fn resolve_with(
             asn: 0,
             org: sanitize_org(name),
             known: Some(KnownIsp::from_name(name).unwrap_or(KnownIsp::Other)),
-            trusted: true,
+            https_asn: true,
         }),
     }
 }
@@ -456,7 +458,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(info.known, Some(KnownIsp::TurkTelekom));
-        assert!(info.trusted);
+        assert!(info.https_asn);
         // An unknown manual name falls back to Other without detecting.
         let info = resolve_with(&IspChoice::Manual("nonsense\u{7}".into()), || {
             panic!("detect must not run")
@@ -479,11 +481,11 @@ mod tests {
             asn: 9121,
             org: String::new(),
             known: None,
-            trusted: false,
+            https_asn: false,
         };
-        assert_eq!(i.trusted_asn(), None);
-        i.trusted = true;
-        assert_eq!(i.trusted_asn(), Some(9121));
+        assert_eq!(i.https_asn(), None);
+        i.https_asn = true;
+        assert_eq!(i.https_asn(), Some(9121));
     }
 
     #[test]
@@ -496,7 +498,7 @@ mod tests {
             o[..2].to_vec()
         };
         assert_eq!(first(tt, ""), [FakeTtlSplit, Disorder]);
-        // Too few reports change nothing.
+        // Too few PCs change nothing.
         let few =
             "TurkTelekom discord.com fake-bad-sum 2 2 2\nTurkTelekom own fake-bad-sum 60 60 1";
         assert_eq!(first(tt, few), [FakeTtlSplit, Disorder]);
@@ -545,7 +547,28 @@ mod tests {
             KnownIsp::TurkTelekom.guessed_order()[0],
             StrategyId::FakeTtlSplit
         );
-        assert_eq!(KnownIsp::Vodafone.guessed_order()[0], StrategyId::Disorder);
+        assert_eq!(
+            KnownIsp::Vodafone.preferred_order(),
+            vec![
+                StrategyId::Disorder,
+                StrategyId::SplitSni,
+                StrategyId::FakeTtl,
+                StrategyId::FakeTtlSplit,
+                StrategyId::FakeBadSum,
+                StrategyId::Split1,
+            ]
+        );
+        assert_eq!(
+            KnownIsp::Superonline.preferred_order(),
+            vec![
+                StrategyId::FakeTtl,
+                StrategyId::FakeTtlSplit,
+                StrategyId::Disorder,
+                StrategyId::SplitSni,
+                StrategyId::FakeBadSum,
+                StrategyId::Split1,
+            ]
+        );
         // Unknown ISP: the order is the default one, mildest cutter inside the name first.
         assert_eq!(
             KnownIsp::Other.guessed_order(),
@@ -570,6 +593,6 @@ mod tests {
         let info = detect(Duration::from_secs(4)).expect("detect");
         assert!(info.asn > 0);
         assert!(info.known.is_some());
-        println!("known={:?} trusted={}", info.known, info.trusted);
+        println!("known={:?} https_asn={}", info.known, info.https_asn);
     }
 }

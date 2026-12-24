@@ -19,13 +19,14 @@ use anyhow::{bail, Context, Result};
 use windows_sys::Win32::Foundation::{LocalFree, ERROR_ALREADY_EXISTS, HANDLE, LUID};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT,
+    SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation, GetTokenInformation,
+    AclSizeInformation, AdjustTokenPrivileges, GetAce, GetAclInformation,
+    GetSecurityDescriptorDacl, GetTokenInformation,
     LookupPrivilegeValueW, TokenSessionId, TokenUser, ACCESS_ALLOWED_ACE, ACL,
     ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -39,6 +40,15 @@ use super::paths;
 /// Owner SYSTEM, Administrators + SYSTEM full control (inherited), Users read/execute only.
 const SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)";
 
+/// The same without the Users, for a folder and for a file. Who may read a file may also hold it
+/// open so that nobody else can: that would keep the driver from starting, or the settings from
+/// being read.
+const PRIVATE_DIR: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+const PRIVATE_FILE: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const WRITE_DAC: u32 = 0x0004_0000;
+const DELETE: u32 = 0x0001_0000;
 const READ_CONTROL: u32 = 0x0002_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | DELETE | WRITE_DAC |
@@ -312,6 +322,19 @@ fn analyze(handle: HANDLE, forbidden: u32) -> Result<(OwnerKind, bool)> {
 /// Is there a directory at `path` that only administrators could have written to? False for
 /// links and files. It cannot be renamed or deleted while it is being looked at.
 fn check(path: &Path, rules: &Rules) -> Result<bool> {
+    look(path, rules, false)
+}
+
+/// Is what is at `path`, a folder or a file, something only administrators could have written to?
+/// False for links, and when it cannot be read.
+pub(crate) fn only_admins_write(path: &Path) -> bool {
+    look(path, &RULES, true).unwrap_or_else(|e| {
+        tracing::warn!("cannot check who may write {}: {e:#}", path.display());
+        false
+    })
+}
+
+fn look(path: &Path, rules: &Rules, files_too: bool) -> Result<bool> {
     let f = OpenOptions::new()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -320,7 +343,7 @@ fn check(path: &Path, rules: &Rules) -> Result<bool> {
         .with_context(|| format!("open {}", path.display()))?;
     let md = f.metadata()?;
     let is_reparse = md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    if !is_reparse && !md.is_dir() {
+    if !is_reparse && !md.is_dir() && !files_too {
         return Ok(false);
     }
     let (owner, non_admin_write) = analyze(f.as_raw_handle() as HANDLE, rules.forbidden)?;
@@ -347,7 +370,12 @@ const RULES: Rules = Rules {
 
 /// Create `path` with the protected DACL. Returns false when something is there already.
 fn create(path: &Path, rules: &Rules) -> Result<bool> {
-    let sd = Sd::new(rules.sddl)?;
+    create_as(path, rules.sddl)
+}
+
+/// Create the folder `path` with what `sddl` says. Returns false when something is there already.
+fn create_as(path: &Path, sddl: &str) -> Result<bool> {
+    let sd = Sd::new(sddl)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.psd,
@@ -385,6 +413,49 @@ fn secure_dir(path: &Path, rules: &Rules) -> Result<bool> {
     Ok(moved)
 }
 
+/// Only an owner: the new folder takes who may do what from the one it is in.
+const OWNER: &str = "O:BA";
+
+/// `create_dir_all` for what lies in the data folder. As administrator, every folder made here
+/// belongs to the Administrators like those of [`secure_data_dir`]: the installer removes no
+/// others. It only makes what is missing and judges nothing that is there.
+pub(crate) fn create_dirs(path: &Path) -> Result<()> {
+    let elevated = super::is_elevated();
+    create_dirs_with(path, &|dir| elevated.then(|| rights_of(dir)))
+}
+
+fn rights_of(dir: &Path) -> &'static str {
+    let root = paths::data_dir();
+    if dir == root {
+        SDDL
+    } else if dir == paths::bin_dir() || dir == root.join(paths::INSTANCE) {
+        PRIVATE_DIR
+    } else {
+        OWNER
+    }
+}
+
+fn create_dirs_with<'a>(path: &Path, sddl: &dyn Fn(&Path) -> Option<&'a str>) -> Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dirs_with(parent, sddl)?;
+    }
+    match sddl(path) {
+        Some(sddl) => {
+            create_as(path, sddl)?;
+        }
+        None => match std::fs::create_dir(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("create {}", path.display())),
+        },
+    }
+    anyhow::ensure!(path.is_dir(), "{} is not a folder", path.display());
+    Ok(())
+}
+
 /// Rename an untrusted folder (or file, or link) without opening anything in it.
 fn move_aside(path: &Path) -> Result<()> {
     let stamp = std::time::SystemTime::now()
@@ -401,14 +472,174 @@ fn move_aside(path: &Path) -> Result<()> {
     })
 }
 
+/// Give an open file or folder the permissions of `sddl` and nothing from its parent.
+fn restrict(file: &std::fs::File, sddl: &str) -> Result<()> {
+    let sd = Sd::new(sddl)?;
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut ACL = null_mut();
+    // SAFETY: a valid descriptor and out pointers; the list points into `sd`, which outlives its
+    // use; the handle is live.
+    unsafe {
+        if GetSecurityDescriptorDacl(sd.psd, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            bail!("the permissions have no list");
+        }
+        let rc = SetSecurityInfo(
+            file.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null(),
+        );
+        if rc != 0 {
+            return Err(win_err(rc, "SetSecurityInfo"));
+        }
+    }
+    Ok(())
+}
+
+/// Take the Users' right to read from something earlier versions made. Links are left alone.
+fn make_private(path: &Path, sddl: &str) -> Result<()> {
+    let file = match OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("open {}", path.display())),
+    };
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!("{} is a link", path.display());
+    }
+    restrict(&file, sddl)
+}
+
+/// Give an open file another name in its folder, replacing what has it. The usual call opens the
+/// folder for writing, and any program that may list the folder can hold it so that this fails.
+/// Works while others have the old file open, if they allow deleting it, as virus scanners do.
+fn rename_in_place(file: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileRenameInformation, FileRenameInformationEx, NtSetInformationFile, FILE_RENAME_INFORMATION,
+    };
+    /// Replace the target | at once, even if it is open | even if it is read-only.
+    const FLAGS: u32 = 0x1 | 0x2 | 0x40;
+    use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    let name: Vec<u16> = name.encode_wide().collect();
+    let at = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let size = (at + name.len() * 2).max(size_of::<FILE_RENAME_INFORMATION>());
+    // Of u64, because the structure needs that alignment.
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    // SAFETY: the zeroed buffer is aligned and large enough for the structure and the name behind
+    // it; a name without a folder means the folder the file is in; the handle is live.
+    let status = unsafe {
+        let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        (*info).Anonymous.Flags = FLAGS;
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        let to = info.cast::<u8>().add(at).cast::<u16>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), to, name.len());
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut io: IO_STATUS_BLOCK = std::mem::zeroed();
+        let mut status = NtSetInformationFile(handle, &mut io, info.cast(), size as u32, FileRenameInformationEx);
+        if status < 0 {
+            // Not every file system knows that one.
+            (*info).Anonymous.Flags = 0;
+            (*info).Anonymous.ReplaceIfExists = true;
+            status = NtSetInformationFile(handle, &mut io, info.cast(), size as u32, FileRenameInformation);
+        }
+        status
+    };
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: a plain conversion.
+    Err(std::io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32))
+}
+
+/// Replace a file so that a crash or a power cut leaves the old or the new content, never half of
+/// it or nothing. As administrator, nobody but administrators can read the new file.
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_file_as(path, bytes, super::is_elevated().then_some(PRIVATE_FILE))
+}
+
+fn write_file_as(path: &Path, bytes: &[u8], sddl: Option<&str>) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        create_dirs(parent)?;
+    }
+    let tmp = paths::tmp_of(path);
+    let written = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | DELETE)
+            // Nobody gets in before the permissions are set.
+            .share_mode(0)
+            .open(&tmp)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        if let Some(sddl) = sddl {
+            restrict(&f, sddl)?;
+        }
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        Ok(f)
+    })();
+    let replaced = written.and_then(|f| {
+        let name = path.file_name().context("a file name")?;
+        let mut done = rename_in_place(&f, name);
+        // A virus scanner may look at the old file for a moment.
+        for _ in 0..5 {
+            if done.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            done = rename_in_place(&f, name);
+        }
+        done.with_context(|| format!("replacing {}", path.display()))
+    });
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    replaced
+}
+
 /// Create/verify `%ProgramData%\KarasuDPI` (+ `bin`, `logs`, `reports`). Returns true when an
 /// untrusted folder was found and moved aside (`<name>.untrusted-<time>`, kept for the user).
 pub fn secure_data_dir() -> Result<bool> {
     enable_privileges();
     let root = paths::data_dir();
     let mut moved = secure_dir(&root, &RULES)?;
-    for sub in ["bin", "logs", "reports"] {
+    for sub in [paths::LOGS, paths::REPORTS] {
         moved |= secure_dir(&root.join(sub), &RULES)?;
+    }
+    // Judged like the others, because earlier versions let the Users read it.
+    let bin = root.join(paths::BIN);
+    moved |= secure_dir(&bin, &Rules { sddl: PRIVATE_DIR, ..RULES })?;
+    // The folder itself, the reports and the logs stay readable: the user opens them in Explorer.
+    let driver = [paths::DRIVER_DLL, paths::DRIVER_SYS].map(|f| bin.join(f));
+    let config = root.join(paths::CONFIG);
+    let own = [
+        paths::unreadable_of(&config),
+        config,
+        root.join(paths::CACHE),
+        root.join(paths::REPORT_CODE),
+    ];
+    // Each with what a write that did not end leaves.
+    let own = own.into_iter().flat_map(|p| [paths::tmp_of(&p), p]);
+    let private = std::iter::once((bin, PRIVATE_DIR))
+        .chain(driver.into_iter().chain(own).map(|p| (p, PRIVATE_FILE)));
+    for (path, sddl) in private {
+        if let Err(e) = make_private(&path, sddl) {
+            tracing::warn!("cannot restrict who reads {}: {e:#}", path.display());
+        }
     }
     Ok(moved)
 }
@@ -417,20 +648,14 @@ pub fn secure_data_dir() -> Result<bool> {
 /// SYSTEM only. Users with read access could otherwise prevent opening the lock file by denying
 /// file sharing. The existing data folder must have been secured before calling this function.
 pub(crate) fn secure_instance_dir() -> Result<std::path::PathBuf> {
-    let dir = paths::data_dir().join("instance");
+    let dir = paths::data_dir().join(paths::INSTANCE);
     let rules = Rules {
-        sddl: "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+        sddl: PRIVATE_DIR,
         any_owner: false,
         forbidden: u32::MAX,
     };
     secure_dir(&dir, &rules)?;
     Ok(dir)
-}
-
-/// The same for the folder of the copy that starts with Windows.
-pub(crate) fn secure_program_dir() -> Result<()> {
-    enable_privileges();
-    secure_dir(&paths::program_dir(), &RULES).map(|_| ())
 }
 
 #[cfg(test)]
@@ -493,6 +718,73 @@ mod tests {
     }
 
     #[test]
+    fn a_private_file_cannot_be_opened_by_others() {
+        if crate::platform::is_elevated() {
+            return; // an administrator may read it
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let open = |p: &Path| std::fs::File::open(p).map_err(|e| e.kind());
+        // What an earlier version wrote, even while somebody has it open.
+        let old = dir.path().join("config.toml");
+        std::fs::write(&old, "x").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&old).unwrap();
+        make_private(&old, PRIVATE_FILE).unwrap();
+        drop(held);
+        assert_eq!(open(&old).unwrap_err(), std::io::ErrorKind::PermissionDenied);
+        // What this version writes.
+        let new = dir.path().join("cache.toml");
+        // As administrator the file can still be renamed; here its owner needs the right to.
+        write_file_as(&new, b"x", Some("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x130080;;;OW)")).unwrap();
+        assert_eq!(open(&new).unwrap_err(), std::io::ErrorKind::PermissionDenied);
+        assert!(!dir.path().join("cache.toml.tmp").exists());
+        make_private(&dir.path().join("missing"), PRIVATE_FILE).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_file(&path, b"old").unwrap();
+        write_file(&path, b"older").unwrap();
+        let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+        assert!(write_file(&path, b"new").is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&path).unwrap(), b"older");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_held_folder_does_not_stop_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_file(&path, b"old").unwrap();
+        // As any program can that may list the folder.
+        let _held = OpenOptions::new()
+            .access_mode(1) // FILE_LIST_DIRECTORY
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir.path())
+            .unwrap();
+        write_file(&path, b"new").unwrap();
+        // Nor does a virus scanner that reads the old file.
+        let _scanner = OpenOptions::new().read(true).share_mode(7).open(&path).unwrap();
+        write_file(&path, b"newer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        assert!(!dir.path().join("config.toml.tmp").exists());
+    }
+
+    #[test]
+    fn a_link_does_not_get_new_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) = (dir.path().join("target"), dir.path().join("bin"));
+        std::fs::create_dir(&target).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).args([&link, &target]).output().unwrap();
+        assert!(made.status.success());
+        assert!(make_private(&link, PRIVATE_DIR).is_err());
+        assert!(std::fs::read_dir(&target).is_ok());
+    }
+
+    #[test]
     fn a_new_folder_is_protected_and_then_kept() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("App");
@@ -512,6 +804,85 @@ mod tests {
         secure_dir(&root, &TEST).unwrap();
         // Right DACL, but it belongs to the user who runs the tests.
         assert!(!check(&root, &RULES).unwrap() || crate::platform::is_elevated());
+    }
+
+    /// The owner of a folder, as a SID.
+    fn owner_of(path: &Path) -> String {
+        let f = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap();
+        let (mut owner, mut psd) = (null_mut(), null_mut());
+        // SAFETY: a live handle and valid out pointers; the descriptor is freed after its use.
+        unsafe {
+            let rc = GetSecurityInfo(
+                f.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut psd,
+            );
+            assert_eq!(rc, 0);
+            let sid = sid_to_string(owner).unwrap();
+            LocalFree(psd as _);
+            sid
+        }
+    }
+
+    #[test]
+    fn missing_folders_are_made_with_the_owner_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("a").join("b");
+        let me = current_user_sid().unwrap();
+        let mine = format!("O:{me}");
+        create_dirs_with(&deep, &|_| Some(&mine)).unwrap();
+        assert_eq!(owner_of(&deep), me);
+        assert_eq!(owner_of(deep.parent().unwrap()), me);
+        // Only the owner is set: the permissions come from above, so it can be written to.
+        std::fs::write(deep.join("x"), "x").unwrap();
+        create_dirs_with(&deep, &|_| Some("O:BA")).unwrap();
+        if !crate::platform::is_elevated() {
+            // The owner is applied: only an administrator may give a folder to the Administrators.
+            assert!(create_dirs_with(&dir.path().join("c"), &|_| Some("O:BA")).is_err());
+        }
+        create_dirs(&dir.path().join("d").join("e")).unwrap();
+        assert!(create_dirs(&deep.join("x")).is_err(), "a file is no folder");
+    }
+
+    #[test]
+    fn the_data_folders_get_their_own_permissions() {
+        let root = paths::data_dir();
+        assert_eq!(rights_of(&root), SDDL);
+        assert_eq!(rights_of(&paths::bin_dir()), PRIVATE_DIR);
+        assert_eq!(rights_of(&root.join(paths::INSTANCE)), PRIVATE_DIR);
+        assert_eq!(rights_of(&paths::logs_dir()), "O:BA");
+        assert_eq!(rights_of(&paths::reports_dir()), "O:BA");
+    }
+
+    #[test]
+    fn who_may_write_a_file_or_folder_counts_like_in_program_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // What a folder in Program Files inherits, without the owner: see `TEST`.
+        let like = Rules {
+            sddl: "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICIIO;GA;;;CO)(A;OICI;0x1200a9;;;AC)",
+            ..TEST
+        };
+        let folder = dir.path().join("Karasu");
+        secure_dir(&folder, &like).unwrap();
+        assert!(look(&folder, &like, true).unwrap());
+        // The user of the test can write into the temporary folder, and owns the file.
+        let file = dir.path().join("exe");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!look(&file, &like, true).unwrap());
+        assert!(!only_admins_write(&file));
+        assert!(!only_admins_write(&dir.path().join("missing")));
+        restrict(&OpenOptions::new().access_mode(WRITE_DAC | READ_CONTROL).open(&file).unwrap(), "D:P(A;;FA;;;BA)(A;;0x1200a9;;;BU)").unwrap();
+        assert!(look(&file, &like, true).unwrap());
+        assert!(!look(&file, &like, false).unwrap(), "a file is not a folder");
     }
 
     #[test]

@@ -24,6 +24,8 @@ pub const MAX_ADDRESSES: usize = 60;
 const MAX_SWITCHED: usize = 2000;
 /// Longest title the user can give a site, in characters.
 const MAX_LABEL: usize = 40;
+/// Why [`add`] refuses a site that is there.
+pub(crate) const ON_THE_LIST: &str = "This site is on the list already.";
 
 /// Other words people know a site or its app by, and its catalogue entry.
 const ALIASES: &[(&str, &str)] = &[
@@ -468,6 +470,20 @@ impl Site {
             .collect()
     }
 
+    /// Take back what makes this site do less, or something else, than `old`: its switches, and
+    /// addresses that were taken off. What was added since stays, and so do title and suggestions.
+    pub fn back_to(&mut self, old: &Site) {
+        self.disabled = old.disabled;
+        self.removed.retain(|h| old.removed.contains(h));
+        let here: HashSet<String> = self.hosts().iter().map(|(h, _)| (*h).to_owned()).collect();
+        self.addresses.extend(old.addresses.iter().filter(|h| !here.contains(*h)).cloned());
+        self.extra_addresses.extend(old.extra_addresses.iter().filter(|a| !here.contains(&a.host)).cloned());
+        for a in old.addresses() {
+            self.dismissed.retain(|h| *h != a.host);
+            self.switch(&a.host, a.on);
+        }
+    }
+
     /// The host to ask for more addresses: the typed one, once.
     pub fn to_scan(&self) -> Option<&str> {
         (!self.known() && !self.scanned).then_some(&self.name)
@@ -859,7 +875,7 @@ pub fn add(list: &mut Vec<Site>, raw: &str) -> Result<usize, &'static str> {
                 continue;
             }
             if a.on && site.enabled() {
-                return Err("This site is on the list already.");
+                return Err(ON_THE_LIST);
             }
             // In another site's card it may be there only as a suggestion.
             if found.is_none_or(|e| site.entry.as_deref() == Some(e.name)) {

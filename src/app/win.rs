@@ -71,8 +71,8 @@ impl Instance {
     /// Claim the machine-wide lock in a protected directory, or signal a running copy in this
     /// Windows session. Standard users cannot pre-create or deny sharing of these files.
     pub fn claim(dir: &Path, session: u32) -> Result<Option<Instance>> {
-        let lock = open_instance_file(&dir.join("tray.lock"))?;
-        let show = open_instance_file(&dir.join(format!("show-{session}")))?;
+        let lock = open_instance_file(&dir.join(paths::TRAY_LOCK))?;
+        let show = open_instance_file(&dir.join(paths::show_name(session)))?;
         // Capture any stale signal before claiming the lock, so a concurrent second launch
         // can signal during startup and it will still be seen when the UI is ready.
         let seen = read_signal(&show)?;

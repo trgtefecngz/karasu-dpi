@@ -135,6 +135,7 @@ fn t_ms() -> u128 {
 }
 
 fn main() {
+    platform::harden();
     t_ms(); // start the clock
             // Parse first so `--help` and usage errors work before the elevation check.
     let args = Args::parse();
@@ -579,10 +580,10 @@ fn run_auto(
             asn: 0,
             org: String::new(),
             known: None,
-            trusted: false,
+            https_asn: false,
         }
     });
-    let id = netid::current(info.trusted_asn());
+    let id = netid::current(info.https_asn());
     let mut cache = Cache::load(&platform::paths::cache_path());
     let mut cfg = cfg.clone();
     cfg.mode = base_opts.mode;
@@ -598,6 +599,9 @@ fn run_auto(
         cancel,
         settle: select::SETTLE,
         fresh: false,
+        only: None,
+        now: karasu_dpi::auto::cache::now_secs(),
+        same_network: &|| true,
     };
     struct CancellableNetProber<'a>(&'a AtomicBool);
     impl Prober for CancellableNetProber<'_> {

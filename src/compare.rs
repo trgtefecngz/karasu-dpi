@@ -19,6 +19,7 @@ use crate::cli::ProbeResult;
 use crate::config::{Config, DnsChoice, Mode, StrategyChoice};
 use crate::dns::intercept::ResolverReadiness;
 use crate::engine::{EngineOptions, StrategyId};
+use crate::health::{self, DnsSeen, Internet, Line};
 use crate::net::isp::{self, IspInfo};
 use crate::sites::{self, Exam};
 use std::fmt::Write as _;
@@ -30,6 +31,8 @@ use std::time::{Duration, Instant};
 pub const MAX_SITES: usize = 48;
 /// Hosts measured at the same time.
 const HOSTS_PER_BATCH: usize = 16;
+/// Pause between two rounds of the look at the Internet connection.
+pub const ROUND_GAP: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -92,6 +95,8 @@ pub enum StageResult {
         sites: Vec<Verdict>,
         /// In the order of the control list.
         controls: Vec<bool>,
+        /// Blocked sites of which nothing is known but a certificate that is not theirs.
+        wrong_certs: usize,
     },
 }
 
@@ -115,6 +120,16 @@ impl StageResult {
     /// Did an ordinary host answer?
     pub fn network_ok(&self) -> bool {
         matches!(self, StageResult::Measured { controls, .. } if controls.contains(&true))
+    }
+
+    /// Sites that look blocked. One wrong certificate may be a fault of that site; the same on
+    /// several, while the ordinary sites are fine, is not.
+    fn look_blocked(&self) -> Option<usize> {
+        let StageResult::Measured { sites, wrong_certs, .. } = self else {
+            return None;
+        };
+        let blocked = sites.iter().filter(|v| **v == Verdict::Blocked).count();
+        Some(if (blocked, *wrong_certs) == (1, 1) { 0 } else { blocked })
     }
 
     /// Sites open, and none is blocked. Sites that did not answer at all prove nothing.
@@ -143,6 +158,10 @@ pub struct ComparedSite {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comparison {
+    /// The connection itself, measured before everything else.
+    pub internet: Option<Internet>,
+    /// What Secure DNS saw during the test.
+    pub dns_seen: Option<DnsSeen>,
     pub sites: Vec<ComparedSite>,
     /// Sites on the list that did not fit in the test.
     pub left_out: usize,
@@ -158,6 +177,11 @@ pub struct Comparison {
 impl Comparison {
     pub fn stage(&self, s: Stage) -> &StageResult {
         &self.stages[s.index()]
+    }
+
+    /// The state of the Internet connection in one sentence.
+    pub fn internet_sentence(&self) -> Option<String> {
+        self.internet.as_ref().map(|i| i.sentence(self.stages[0].look_blocked()))
     }
 
     /// An ordinary host answered without a method but not with it.
@@ -184,6 +208,9 @@ impl Comparison {
 pub struct Deps {
     pub engine: Box<dyn EngineFactory>,
     pub prober: Arc<dyn Prober + Send + Sync>,
+    pub line: Arc<dyn Line>,
+    /// See [`ROUND_GAP`].
+    pub round_gap: Duration,
     pub timeout: Duration,
     /// Wait after changing the engine before measuring.
     pub settle: Duration,
@@ -196,6 +223,8 @@ impl Deps {
         Deps {
             engine: Box::new(crate::auto::monitor::SystemEngine),
             prober: Arc::new(crate::auto::probe::NetProber),
+            line: Arc::new(health::SystemLine),
+            round_gap: ROUND_GAP,
             timeout: crate::auto::monitor::PROBE_TIMEOUT,
             settle: select::SETTLE,
             flush_dns: Box::new(|| {
@@ -225,6 +254,18 @@ impl EngineControl for Control<'_> {
 /// Measure all stages. `known` is the method that was in use before; without one Auto looks for
 /// it here. `progress` gets the stage that starts and what is known so far. `None` when cancelled.
 pub fn run(
+    deps: Deps,
+    cfg: &Config,
+    known: Option<StrategyId>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Stage, &Comparison),
+) -> Option<Comparison> {
+    let out = measure_all(deps, cfg, known, cancel, progress);
+    crate::cli::log_refused_certificates();
+    out
+}
+
+fn measure_all(
     mut deps: Deps,
     cfg: &Config,
     known: Option<StrategyId>,
@@ -235,6 +276,8 @@ pub fn run(
     let left_out = exam.len().saturating_sub(MAX_SITES);
     exam.truncate(MAX_SITES);
     let mut out = Comparison {
+        internet: None,
+        dns_seen: None,
         sites: exam
             .iter()
             .map(|e| ComparedSite {
@@ -267,6 +310,8 @@ pub fn run(
     };
 
     progress(Stage::PassThrough, &out);
+    out.internet = Some(health::measure(&deps.line, &prober, &control_list(cfg), deps.round_gap, cancel)?);
+    progress(Stage::PassThrough, &out);
     out.stages[0] = measure(false);
     if stopped() {
         return None;
@@ -293,6 +338,7 @@ pub fn run(
             return Some(out);
         }
     };
+    let started = Instant::now();
     let dns_now = || match engine.dns_stats() {
         _ if cfg.dns == DnsChoice::Off => DnsOutcome::Off,
         Some(d) => match d.readiness {
@@ -350,6 +396,10 @@ pub fn run(
                         cancel,
                         settle: deps.settle,
                         fresh: true,
+                        // The same sites as the stages, or their results would not fit together.
+                        only: Some(&exam),
+                        now: 0,
+                        same_network: &|| true,
                     },
                     &mut Cache::in_memory(),
                 );
@@ -379,6 +429,14 @@ pub fn run(
     if stopped() {
         return None;
     }
+    out.dns_seen = engine.dns_stats().map(|d| DnsSeen {
+        seen: d.seen,
+        answered: d.answered,
+        passed: d.passed,
+        watched: started.elapsed(),
+        // The test itself looked every site up, with an empty cache.
+        quiet: d.seen == 0 && matches!(d.readiness, ResolverReadiness::Ready { .. }),
+    });
     if !engine.is_running() {
         out.engine_error = Some("the engine stopped during the test".to_owned());
     }
@@ -391,7 +449,7 @@ fn hinted_isp(cfg: &Config) -> IspInfo {
         asn: 0,
         org: String::new(),
         known: None,
-        trusted: false,
+        https_asn: false,
     })
 }
 
@@ -441,6 +499,7 @@ fn measure(prober: &dyn Prober, exam: &[Exam], controls: &[&str], timeout: Durat
         .map(|r| r.result == ProbeResult::Ok)
         .collect();
     let mut left = results[controls.len()..].iter();
+    let mut wrong_certs = 0;
     let sites = exam
         .iter()
         .map(|e| {
@@ -456,13 +515,17 @@ fn measure(prober: &dyn Prober, exam: &[Exam], controls: &[&str], timeout: Durat
                 .iter()
                 .any(|r| r.result != ProbeResult::Ok && !r.result.unreachable())
             {
+                let only_certs = of.iter().all(|r| {
+                    matches!(r.result, ProbeResult::Ok | ProbeResult::BadCert) || r.result.unreachable()
+                });
+                wrong_certs += usize::from(only_certs);
                 Verdict::Blocked
             } else {
                 Verdict::Unjudged
             }
         })
         .collect();
-    StageResult::Measured { sites, controls }
+    StageResult::Measured { sites, controls, wrong_certs }
 }
 
 fn ask_all(prober: &dyn Prober, hosts: &[(String, bool)], timeout: Duration) -> Vec<HostResult> {
@@ -503,9 +566,11 @@ fn ask_all(prober: &dyn Prober, hosts: &[(String, bool)], timeout: Duration) -> 
 
 /// The short report the user can paste into a message. The sites the user put on the list are
 /// numbered instead of named, and everything goes through the same masking as the full report.
-pub fn report(cfg: &Config, c: Option<&Comparison>, state: &str, windows: &str) -> String {
+/// `code` is the [report code](crate::report_code).
+pub fn report(cfg: &Config, c: Option<&Comparison>, state: &str, windows: &str, code: Option<&str>) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "Karasu DPI {} connection report", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(s, "Report code: {} (random; links reports from the same PC)", code.unwrap_or(crate::report_code::NONE));
     let _ = writeln!(s, "Windows:     {windows}");
     let _ = writeln!(s, "State:       {state}");
     let mode = match cfg.mode {
@@ -528,6 +593,9 @@ pub fn report(cfg: &Config, c: Option<&Comparison>, state: &str, windows: &str) 
         if cfg.quic_block { "on" } else { "off" },
         if cfg.udp_fake { "on" } else { "off" },
     );
+    if let Some(text) = c.and_then(Comparison::internet_sentence) {
+        let _ = writeln!(s, "Internet:    {text}");
+    }
     let Some(c) = c else {
         s.push_str("Connection test: not run\n");
         return crate::diag::redact(&s);
@@ -540,10 +608,19 @@ pub fn report(cfg: &Config, c: Option<&Comparison>, state: &str, windows: &str) 
             writeln!(s, "Secure DNS:  {provider}, {latency_ms} ms")
         }
     };
+    if let Some(d) = &c.dns_seen {
+        let _ = writeln!(s, "DNS lookups: {}", d.line());
+        if d.quiet {
+            let _ = writeln!(s, "             {}", health::QUIET);
+        }
+    }
     let _ = match &c.engine_error {
         Some(e) => writeln!(s, "Engine:      error: {e}"),
         None => writeln!(s, "Engine:      healthy, method {}", c.method.map_or_else(|| "none".to_owned(), |m| m.to_string())),
     };
+    if let Some(i) = &c.internet {
+        let _ = write!(s, "\nInternet connection without the app\n{}", i.details());
+    }
     s.push_str("\nConnection test (same sites and control hosts in every stage)\n");
     for stage in Stage::ALL {
         let r = c.stage(stage);
@@ -706,6 +783,44 @@ mod tests {
     }
 
     #[test]
+    fn the_internet_is_judged_before_the_sites() {
+        let cfg = Config::default();
+        let (c, _) = go(|_| {}, &cfg, Some(StrategyId::Disorder));
+        assert_eq!(c.internet_sentence().unwrap(), "Your Internet works. 6 sites look blocked.");
+        let (c, _) = go(|w| w.blocked = false, &cfg, None);
+        assert_eq!(c.internet_sentence().unwrap(), "Your Internet works.");
+        let (c, _) = go(|w| w.offline = true, &cfg, None);
+        assert!(c.internet_sentence().unwrap().contains("nothing answered"));
+        let text = report(&cfg, Some(&c), "Not connected", "Windows 11", None);
+        assert!(text.contains("Internet:    There is a problem with your Internet"), "{text}");
+    }
+
+    #[test]
+    fn one_wrong_certificate_proves_no_block() {
+        let cert = |hosts: &'static [&'static str]| {
+            move |w: &mut WorldState| {
+                w.blocked = false;
+                w.rules = hosts.iter().map(|h| (*h, Rule::WrongCert)).collect();
+            }
+        };
+        let cfg = Config::default();
+        let (c, _) = go(cert(&["pastebin.com"]), &cfg, Some(StrategyId::Disorder));
+        assert_eq!(c.internet_sentence().unwrap(), "Your Internet works.");
+        let (c, _) = go(cert(&["pastebin.com", "bit.ly"]), &cfg, Some(StrategyId::Disorder));
+        assert_eq!(c.internet_sentence().unwrap(), "Your Internet works. 2 sites look blocked.");
+    }
+
+    #[test]
+    fn secure_dns_without_lookups_is_said_in_the_summary() {
+        let cfg = Config::default();
+        let (c, _) = go(|w| w.dns_quiet = true, &cfg, Some(StrategyId::Disorder));
+        assert!(report(&cfg, Some(&c), "Connected", "Windows 11", None).contains(health::QUIET));
+        let (c, _) = go(|_| {}, &cfg, Some(StrategyId::Disorder));
+        let text = report(&cfg, Some(&c), "Connected", "Windows 11", None);
+        assert!(!text.contains(health::QUIET) && text.contains("DNS lookups: seen 40, answered 38, passed on to the system 2"), "{text}");
+    }
+
+    #[test]
     fn no_network_is_not_a_failed_method() {
         let (c, _) = go(|w| w.offline = true, &Config::default(), None);
         assert_eq!(c.stages[2], StageResult::Skipped(Skip::NoNetwork));
@@ -756,6 +871,15 @@ mod tests {
         let (c, _) = go(|_| {}, &cfg, Some(StrategyId::Disorder));
         assert_eq!((c.sites.len(), c.left_out), (MAX_SITES, 66 - MAX_SITES));
         assert!(c.sites.iter().all(|s| s.own));
+
+        // The search inside the test looks at the same sites, not at those that were left out.
+        let one_blocked = |w: &mut WorldState| {
+            w.rules = vec![("site59.example", Rule::Needs(vec![StrategyId::FakeTtl])), ("example", Rule::Open)];
+        };
+        let (c, world) = go(one_blocked, &cfg, None);
+        assert_eq!((c.sites.len(), c.method), (MAX_SITES, Some(StrategyId::FakeTtl)));
+        let others = ["discord", "roblox", "site0.example"];
+        assert!(!world.asked().iter().any(|h| others.iter().any(|o| h.contains(o))), "{:?}", world.asked());
     }
 
     #[test]
@@ -769,13 +893,15 @@ mod tests {
         }
         cfg.sites[0].set_label("My clinic");
         let (c, _) = go(|_| {}, &cfg, Some(StrategyId::Disorder));
-        let text = report(&cfg, Some(&c), "Connected", "Windows 11");
+        let text = report(&cfg, Some(&c), "Connected", "Windows 11", Some("K7F3-Q2MD"));
+        assert!(text.contains("\nReport code: K7F3-Q2MD (random"), "{text}");
         for private in ["private.example", "imgur", "clinic", "secret.example", "token"] {
             assert!(!text.contains(private), "{private} in:\n{text}");
         }
         for part in ["[custom-domain-1]", "[custom-domain-2]", "Discord", "8 / 8 open", "disorder", "secure DNS custom"] {
             assert!(text.contains(part), "{part} not in:\n{text}");
         }
-        assert!(report(&cfg, None, "Not connected", "Windows 11").contains("not run"));
+        let text = report(&cfg, None, "Not connected", "Windows 11", None);
+        assert!(text.contains("not run") && text.contains("Report code: none"), "{text}");
     }
 }

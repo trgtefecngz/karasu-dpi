@@ -323,6 +323,15 @@ impl Prepared {
             paused: opts.paused,
         }
     }
+
+    /// Does this treat packets as `other` does? The decoys come from a constant. While paused the
+    /// strategy does not count.
+    pub fn acts_like(&self, other: &Prepared) -> bool {
+        self.paused == other.paused
+            && (self.paused || self.strategy == other.strategy)
+            && self.mode == other.mode
+            && self.targets == other.targets
+    }
 }
 
 /// Decoy `GET /` request for `host` (falls back to `www.w3.org` for a host that is not a plain

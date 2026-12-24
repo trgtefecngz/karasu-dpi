@@ -14,6 +14,19 @@ export struct SiteRow {
     status: string,
     tone: Tone,
     on: bool,
+    // Differs from what the connection runs with.
+    waiting: bool,
+}
+
+// The choices that wait for "Apply".
+export struct WaitingFor {
+    mode: bool,
+    method: bool,
+    isp: bool,
+    dns: bool,
+    quic: bool,
+    udp: bool,
+    sites: bool,
 }
 
 export struct AddressRow {
@@ -71,6 +84,12 @@ export global App {
     // False while a test or report runs or the engine stops for good.
     in property <bool> can-change: true;
     in property <bool> can-retry;
+    // "2 changes" that wait, or "Applying…"; empty when there is nothing to say.
+    in property <string> waiting;
+    in property <bool> applying;
+    in property <WaitingFor> waiting-for;
+    callback apply();
+    callback discard();
     callback act(Action);
     callback follow(Jump);
 
@@ -80,6 +99,9 @@ export global App {
     in property <string> dns-value;
     in property <string> dns-detail;
     in property <Tone> dns-tone;
+    // What Auto does, or why Secure DNS may have nothing to do; empty when there is nothing to say.
+    in property <string> dns-note;
+    in property <bool> dns-quiet;
     in property <string> method-value;
     in property <string> method-detail;
     in property <Tone> method-tone;
@@ -131,9 +153,11 @@ export global App {
     in property <int> sites-serial;
     in property <int> sites-direction;
     in property <bool> searching;
+    // What the search box holds; the list is filtered by it.
+    in-out property <string> search-text;
     in-out property <bool> removing;
     in-out property <bool> adding;
-    callback search(string);
+    callback search();
     callback go-sites(int);
     // Title and address; whether it was added.
     callback add-site(string, string) -> bool;
@@ -179,10 +203,17 @@ export global App {
     in property <string> test-subtitle;
     in property <[StageCard]> stages;
     in property <[TestRow]> test-rows;
+    // Lines of the table on one page.
+    in property <int> test-lines: 6;
+    // The two cards under it have more to say than fits side by side.
+    in property <bool> test-wide;
     in property <int> test-page;
     in property <int> test-pages: 1;
     in property <int> test-serial;
     in property <int> test-direction;
+    in property <string> internet;
+    in property <string> internet-word;
+    in property <Tone> internet-tone;
     in property <string> health;
     in property <string> health-word;
     in property <Tone> health-tone;

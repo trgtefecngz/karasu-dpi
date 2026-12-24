@@ -5,6 +5,20 @@ use crate::sites::{self, Site};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
+
+/// Why the settings are not what the user had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// The file was damaged. Defaults are in use, and a copy of it was kept.
+    Damaged,
+    /// There was nothing in the file. Defaults are in use.
+    Empty,
+    /// Some sites, profiles or preferences in it could not be read. A copy of it was kept.
+    Partly,
+    /// The file is there but cannot be opened or copied: it must not be written over.
+    Unread,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Mode {
@@ -54,6 +68,14 @@ impl DnsProvider {
             "google" => Some(Self::Google),
             "quad9" => Some(Self::Quad9),
             _ => None,
+        }
+    }
+
+    pub fn choice(self) -> DnsChoice {
+        match self {
+            Self::Cloudflare => DnsChoice::Cloudflare,
+            Self::Google => DnsChoice::Google,
+            Self::Quad9 => DnsChoice::Quad9,
         }
     }
 
@@ -434,18 +456,47 @@ impl Config {
             .map(|p| p.name.as_str())
     }
 
-    /// Load the config. A missing or corrupt file yields defaults (corruption is logged).
+    /// [`Config::load`] for those who never save it.
     pub fn load_or_default(path: &Path) -> Config {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!("cannot read config {}: {e}; using defaults", path.display());
+        Config::load(path).0
+    }
+
+    /// Load the config. A missing file yields defaults, and so does one that cannot be used; then
+    /// the second value says why, because the next save would replace what the user had.
+    pub fn load(path: &Path) -> (Config, Option<Trouble>) {
+        let mut read = std::fs::read(path);
+        for _ in 0..20 {
+            match &read {
+                // A virus scanner, say, may have it open for a moment.
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    read = std::fs::read(path);
                 }
-                return Config::default();
+                _ => break,
+            }
+        }
+        let bytes = match read {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), None),
+            Err(e) => {
+                tracing::warn!("cannot read config {}: {e}; using defaults", path.display());
+                return (Config::default(), Some(Trouble::Unread));
             }
         };
-        let mut cfg: Config = match toml::from_str(&text) {
+        if bytes.iter().all(|b| b.is_ascii_whitespace() || *b == 0) {
+            // What a power cut can leave. There is nothing to keep, and an earlier copy may hold more.
+            tracing::warn!("config {} is empty; using defaults", path.display());
+            return (Config::default(), Some(Trouble::Empty));
+        }
+        let damaged = || {
+            let kept = rescue(path, &bytes);
+            (Config::default(), Some(if kept { Trouble::Damaged } else { Trouble::Unread }))
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            tracing::warn!("config {} is not text; using defaults", path.display());
+            return damaged();
+        };
+        let mut cfg: Config = match toml::from_str(text) {
             Ok(c) => c,
             Err(e) => {
                 // Only the place: the whole error quotes the file, with the user's sites in it.
@@ -454,21 +505,29 @@ impl Config {
                     path.display(),
                     e.span().map(|s| s.start)
                 );
-                // The next save replaces the file; what was in it can still be rescued.
-                if let Err(e) = std::fs::copy(path, path.with_extension("unreadable.toml")) {
-                    tracing::warn!("cannot keep a copy of it: {e}");
-                }
-                return Config::default();
+                return damaged();
             }
         };
+        let raw = toml::from_str::<toml::Table>(text).unwrap_or_default();
+        let listed = |key: &str| raw.get(key).and_then(|v| v.as_array()).map_or(0, Vec::len);
+        let unknown = raw.get("preferences").is_some_and(|p| p.clone().try_into::<Preferences>().is_err());
+        let mut trouble = None;
+        if unknown || cfg.sites.len() < listed("sites") || cfg.profiles.len() < listed("profiles") {
+            trouble = Some(if rescue(path, &bytes) { Trouble::Partly } else { Trouble::Unread });
+        }
         if std::mem::take(&mut cfg.dns_auto) {
             cfg.dns = DnsChoice::Auto;
         }
+        let before = cfg.sites.len();
         cfg.sites = sites::cleaned(cfg.sites);
+        let mut lost = cfg.sites.len() < before;
         for site in std::mem::take(&mut cfg.my_sites) {
-            let _ = sites::add(&mut cfg.sites, &site);
+            lost |= sites::add(&mut cfg.sites, &site).is_err_and(|why| why != sites::ON_THE_LIST);
         }
-        cfg
+        if lost && trouble.is_none() {
+            trouble = Some(if rescue(path, &bytes) { Trouble::Partly } else { Trouble::Unread });
+        }
+        (cfg, trouble)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -478,13 +537,76 @@ impl Config {
             file.dns_auto = true;
         }
         let text = toml::to_string_pretty(&file).context("serializing config")?;
-        crate::targets::write_atomic(path, &text)
+        crate::platform::secure::write_file(path, text.as_bytes())
     }
+}
+
+/// Keep what was in the settings file before it is replaced. True when nothing can get lost.
+fn rescue(path: &Path, bytes: &[u8]) -> bool {
+    crate::platform::secure::write_file(&crate::platform::paths::unreadable_of(path), bytes)
+        .inspect_err(|e| tracing::warn!("cannot keep a copy of the config: {e:#}"))
+        .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_cannot_be_used_is_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let copy = dir.path().join("config.unreadable.toml");
+        assert_eq!(Config::load(&path), (Config::default(), None));
+        // Saved by an editor in another encoding.
+        let utf16: Vec<u8> = "mode = \"General\"".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bad in [&b"mode = \"General\" # \xfe\xfd"[..], &utf16, b"mode = ", b"\0\0a"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(Config::load(&path), (Config::default(), Some(Trouble::Damaged)));
+            assert_eq!(std::fs::read(&copy).unwrap(), bad);
+        }
+        // An empty file has nothing to keep, and must not replace the copy that has.
+        for empty in [&b""[..], &[0; 300]] {
+            std::fs::write(&path, empty).unwrap();
+            assert_eq!(Config::load(&path).1, Some(Trouble::Empty));
+            assert_eq!(std::fs::read(&copy).unwrap(), b"\0\0a");
+        }
+        // A copy that is write-protected can still be replaced.
+        let mut p = std::fs::metadata(&copy).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&copy, p).unwrap();
+        std::fs::write(&path, "[preferences]\ntheme = \"Neon\"\n").unwrap();
+        assert_eq!(Config::load(&path).1, Some(Trouble::Partly));
+        // One entry from a later version.
+        let mut text = toml::to_string_pretty(&Config::default()).unwrap();
+        text.push_str("\n[[profiles]]\nname = 5\n");
+        std::fs::write(&path, &text).unwrap();
+        let (cfg, trouble) = Config::load(&path);
+        assert_eq!((cfg.sites.len(), trouble), (Config::default().sites.len(), Some(Trouble::Partly)));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+    }
+
+    #[test]
+    fn a_file_that_is_held_open_is_not_taken_for_an_empty_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mine = Config { mode: Mode::General, ..Config::default() };
+        mine.save(&path).unwrap();
+        let hold = || std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        let held = hold();
+        assert_eq!(Config::load(&path).1, Some(Trouble::Unread));
+        drop(held);
+        // Only for a moment.
+        let held = hold();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                drop(held);
+            });
+            assert_eq!(Config::load(&path), (mine.clone(), None));
+        });
+    }
 
     #[test]
     fn config_roundtrip() {
@@ -736,6 +858,27 @@ mod tests {
         c.sites.clear();
         c.save(&path).unwrap();
         assert!(Config::load_or_default(&path).sites.is_empty());
+    }
+
+    #[test]
+    fn a_site_that_cannot_be_taken_over_is_kept_in_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let copy = dir.path().join("config.unreadable.toml");
+        std::fs::write(&path, "my_sites = [\"mine.example\", \"discord.com\"]\n").unwrap();
+        assert_eq!(Config::load(&path).1, None, "on the list already is not lost");
+        assert!(!copy.exists());
+        for text in [
+            "my_sites = [\"mine.example\", \"not valid\"]\n",
+            "[[sites]]\nname = \"mine.example\"\n\n[[sites]]\nname = \"not valid\"\n",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let (c, trouble) = Config::load(&path);
+            assert_eq!(trouble, Some(Trouble::Partly), "{text}");
+            assert!(c.sites.iter().any(|s| s.name == "mine.example"));
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+            std::fs::remove_file(&copy).unwrap();
+        }
     }
 
     #[test]

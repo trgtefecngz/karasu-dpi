@@ -1,11 +1,11 @@
 // The windows of the app: the panel by the tray, and the menu of the tray icon. The sentences
 // come from Rust (src/app/text.rs); the ui files hold layout, colours and the fixed labels.
-import { Dot, Ease, Hint, Icon, Icons, Kf, Label, Link, Menu, MenuKind, MenuLayer, Press, Scroll, Tag, Tone } from "theme.slint";
-import { Action, AddressRow, App, Cell, Jump, SiteRow, StageCard, TestRow } from "app.slint";
+import { Appear, Dot, Ease, Hint, Icon, Icons, Kf, Label, Link, Menu, MenuKind, MenuLayer, Press, Scroll, Look, Tag, TextButton, Tone, WaitDot } from "theme.slint";
+import { Action, AddressRow, App, Cell, Jump, SiteRow, StageCard, TestRow, WaitingFor } from "app.slint";
 import { Compact } from "compact.slint";
 import { Advanced } from "advanced.slint";
 
-export { Action, AddressRow, App, Cell, Jump, Kf, Menu, MenuKind, SiteRow, StageCard, TestRow, Tone }
+export { Action, AddressRow, App, Cell, Jump, Kf, Menu, MenuKind, SiteRow, StageCard, TestRow, Tone, WaitingFor }
 
 component TabButton inherits Press {
     in property <string> text;
@@ -43,7 +43,7 @@ export component Panel inherits Window {
     no-frame: true;
     // The largest height that fits the screen.
     in property <length> limit: 2000px;
-    // Which pair of corners is lit; chosen once at the start.
+    // Which pair of corners is lit; another one each time the panel opens or changes its size.
     in property <int> light;
     property <length> strip: App.update-strip ? 42px : 0px;
     property <length> wanted: (App.advanced ? 630px : 526px) + strip;
@@ -69,6 +69,17 @@ export component Panel inherits Window {
         Kf.typing = false;
         keys.focus();
     }
+    // The same for the field of an address: it goes when the new name is saved.
+    property <string> editing: App.editing;
+    changed editing => {
+        if (self.editing == "") {
+            Kf.typing = false;
+            keys.focus();
+        }
+    }
+    // And for the buttons of an address or a suggestion that go with it.
+    property <string> cards: App.candidate-count + "/" + App.removed-count + "/" + App.added-count;
+    changed cards => { if (!Kf.typing) { keys.focus(); } }
     property <int> menu-closed: Menu.closed;
     changed menu-closed => { if (!Menu.by-key) { keys.focus(); } }
 
@@ -157,10 +168,45 @@ export component Panel inherits Window {
                         }
                     }
                     Label { text: "Karasu DPI"; font-weight: 600; }
-                    Hint {
+                    if App.waiting == "" : Hint {
                         horizontal-stretch: 1;
                         text: App.advanced ? "/ Advanced" : "· " + App.version;
                         color: Kf.text-3;
+                    }
+                    if App.waiting != "" : HorizontalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            WaitDot {
+                                opacity: App.applying && App.open && Kf.motion ? 0.3 + 0.7 * abs(cos(360deg * mod(animation-tick(), 1200ms) / 1200ms)) : 1;
+                            }
+                        }
+                        Hint { text: App.waiting; font-weight: 600; color: Kf.companion; horizontal-stretch: 1; }
+                    }
+                    if App.waiting != "" && !App.applying : HorizontalLayout {
+                        spacing: 4px;
+                        VerticalLayout {
+                            alignment: center;
+                            Link {
+                                text: "Discard";
+                                text-size: 12.5px;
+                                tint: Kf.text-2;
+                                enabled: App.can-change;
+                                clicked => { keys.focus(); App.discard(); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            TextButton {
+                                width: 62px;
+                                height: 26px;
+                                text: "Apply";
+                                look: Look.primary;
+                                enabled: App.can-change;
+                                clicked => { keys.focus(); App.apply(); }
+                            }
+                        }
                     }
                     if App.advanced : VerticalLayout {
                         alignment: center;
@@ -219,12 +265,14 @@ export component Panel inherits Window {
                     border-color: App.advanced ? Kf.stroke : App.tone == Tone.off || App.calm-ring ? Kf.ring : Kf.border(Kf.tone(App.tone));
                     background: Kf.canvas;
                     clip: true;
-                    if !App.advanced : Scroll {
-                        content: small.preferred-height;
-                        steps: App.scroll-steps;
-                        small := Compact { width: parent.width; }
+                    if !App.advanced : Appear {
+                        Scroll {
+                            content: small.preferred-height;
+                            steps: App.scroll-steps;
+                            small := Compact { width: parent.width; }
+                        }
                     }
-                    if App.advanced : Advanced { }
+                    if App.advanced : Appear { Advanced { } }
                 }
             }
             if !App.advanced : Rectangle {
@@ -381,6 +429,31 @@ export component TrayMenu inherits Window {
     callback chosen(int);
     callback dismiss();
     public function reset() { keys.focus(); }
+    // From row to row and round at the ends, past a row that cannot be used.
+    function down() {
+        if (row-connect.focused) {
+            row-open.take-focus();
+        } else if (row-open.focused && row-test.enabled) {
+            row-test.take-focus();
+        } else if (row-open.focused || row-test.focused) {
+            row-quit.take-focus();
+        } else if (row-connect.enabled) {
+            row-connect.take-focus();
+        } else {
+            row-open.take-focus();
+        }
+    }
+    function up() {
+        if (row-quit.focused && row-test.enabled) {
+            row-test.take-focus();
+        } else if (row-quit.focused || row-test.focused) {
+            row-open.take-focus();
+        } else if (row-open.focused && row-connect.enabled) {
+            row-connect.take-focus();
+        } else {
+            row-quit.take-focus();
+        }
+    }
     forward-focus: keys;
     keys := FocusScope {
         key-pressed(e) => {
@@ -389,7 +462,11 @@ export component TrayMenu inherits Window {
                 return accept;
             }
             if (e.text == Key.DownArrow) {
-                first.take-focus();
+                root.down();
+                return accept;
+            }
+            if (e.text == Key.UpArrow) {
+                root.up();
                 return accept;
             }
             reject
@@ -429,7 +506,7 @@ export component TrayMenu inherits Window {
                 }
             }
             Rectangle { height: 3px; }
-            first := TrayRow {
+            row-connect := TrayRow {
                 text: App.action == Action.none ? App.title : App.action-text;
                 icon: Icons.power;
                 strong: App.action-primary;
@@ -437,13 +514,13 @@ export component TrayMenu inherits Window {
                 enabled: App.action != Action.none;
                 clicked => { root.chosen(0); }
             }
-            TrayRow { text: "Open Karasu DPI"; hint: "Panel"; icon: Icons.window; clicked => { root.chosen(1); } }
-            TrayRow { text: "Run quick test"; hint: "3-stage"; icon: Icons.activity; enabled: root.can-test; clicked => { root.chosen(2); } }
+            row-open := TrayRow { text: "Open Karasu DPI"; hint: "Panel"; icon: Icons.window; clicked => { root.chosen(1); } }
+            row-test := TrayRow { text: "Run quick test"; hint: "3-stage"; icon: Icons.activity; enabled: root.can-test; clicked => { root.chosen(2); } }
             Rectangle {
                 height: 7px;
                 Rectangle { x: 6px; y: 3px; width: parent.width - 12px; height: 1px; background: Kf.stroke; }
             }
-            TrayRow { text: "Quit Karasu DPI"; icon: Icons.minus; danger: true; clicked => { root.chosen(3); } }
+            row-quit := TrayRow { text: "Quit Karasu DPI"; icon: Icons.minus; danger: true; clicked => { root.chosen(3); } }
         }
     }
 }

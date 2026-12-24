@@ -120,6 +120,14 @@ export component Dot inherits Rectangle {
     background: Kf.tone(tone);
 }
 
+// Marks a choice that is not in use yet.
+export component WaitDot inherits Rectangle {
+    width: 6px;
+    height: 6px;
+    border-radius: 3px;
+    background: Kf.companion;
+}
+
 // Click, hover, keyboard focus and Enter/Space for every control.
 export component Press inherits Rectangle {
     in property <bool> enabled: true;
@@ -269,6 +277,8 @@ export component Switch inherits Rectangle {
     accessible-enabled: enabled;
     accessible-action-default => { press.clicked(); }
     opacity: self.enabled ? 1 : 0.5;
+    // A click on a switch that is off limits must not reach the row behind it.
+    TouchArea { }
     press := Press {
         accessible-role: none;
         enabled: root.enabled;
@@ -280,13 +290,16 @@ export component Switch inherits Rectangle {
         clicked => { root.clicked(); }
         Rectangle {
             // Stretched while it is held.
-            width: press.pressed ? 17px : 13px;
+            property <float> side: root.on ? 1 : 0;
+            property <length> size: press.pressed ? 17px : 13px;
+            // The place follows from the two. Animated as well, it would chase a goal that moves.
+            animate side, size { duration: Kf.motion ? 220ms : 0ms; easing: Ease.spring; }
+            width: self.size;
             height: 13px;
             y: 4px;
-            x: root.on ? parent.width - self.width - 4px : 4px;
+            x: 4px + self.side * (parent.width - 8px - self.size);
             border-radius: 6.5px;
             background: #ffffff;
-            animate x, width { duration: Kf.motion ? 240ms : 0ms; easing: Ease.spring; }
         }
     }
 }
@@ -519,6 +532,25 @@ export component Glide inherits Rectangle {
         height: 100%;
         opacity: root.away ? 0 : 1;
         animate x, opacity { duration: root.away ? 0ms : 250ms; easing: Ease.spring; }
+        @children
+    }
+}
+
+// What it holds comes up softly when it is made.
+export component Appear inherits Rectangle {
+    property <bool> shown;
+    // After the first picture; a change before it would not be animated.
+    Timer {
+        interval: 16ms;
+        running: !root.shown;
+        triggered => { root.shown = true; }
+    }
+    Rectangle {
+        y: root.shown || !Kf.motion ? 0px : 10px;
+        width: 100%;
+        height: 100%;
+        opacity: root.shown || !Kf.motion ? 1 : 0;
+        animate y, opacity { duration: Kf.motion ? 260ms : 0ms; easing: Ease.spring; }
         @children
     }
 }

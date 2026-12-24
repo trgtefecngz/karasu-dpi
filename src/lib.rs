@@ -6,13 +6,17 @@ pub mod auto;
 pub mod cli;
 pub mod compare;
 pub mod config;
+#[cfg(test)]
+mod definition_test;
 pub mod diag;
 pub mod dns;
 pub mod engine;
+pub mod health;
 pub mod logging;
 pub mod net;
 pub mod platform;
 pub mod proto;
+pub mod report_code;
 pub mod scan;
 #[cfg(feature = "sim")]
 pub mod sim;

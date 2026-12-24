@@ -103,9 +103,10 @@ impl Prober for NetProber {
     fn internet_transport_ok(&self, timeout: Duration) -> bool {
         use std::net::{SocketAddr, TcpStream};
         // The same known public resolver IPs used by Secure DNS, with no DNS lookup or payload.
-        let endpoints: [SocketAddr; 3] = [
+        let endpoints: [SocketAddr; 4] = [
             "1.1.1.1:443".parse().unwrap(),
             "8.8.8.8:443".parse().unwrap(),
+            "9.9.9.9:443".parse().unwrap(),
             "[2620:fe::fe]:443".parse().unwrap(),
         ];
         std::thread::scope(|scope| {
@@ -122,7 +123,7 @@ impl Prober for NetProber {
 }
 
 /// Pure verdict. Anything but `ProbeResult::Ok` counts as failure (a block page with a wrong
-/// certificate shows up as `TlsError`). `controls` has one result per control host, in
+/// certificate shows up as `BadCert`). `controls` has one result per control host, in
 /// [`control_list`] order.
 ///
 /// * No control host answers: `Offline` when the baseline says none answered without a strategy

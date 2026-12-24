@@ -83,7 +83,8 @@ function Get-ProbeResult([string]$out, [string]$hostName) {
 # Why a probe host did not return Ok, in words (the probe line only carries the class).
 function Get-ResultMeaning([string]$res) {
     switch ($res) {
-        'TlsError' { 'the TCP connection worked but the TLS handshake failed or the answer was wrong: a block page, or a decoy packet that reached the server and corrupted the stream' }
+        'TlsError' { 'the TCP connection worked but the TLS handshake failed or the answer was wrong: a decoy packet that reached the server and corrupted the stream, for example' }
+        'BadCert'  { 'someone answered with a certificate that is not valid for the host: a block page, or a fault of the site' }
         'Reset'    { 'the connection was reset (a DPI, or the server)' }
         'Timeout'  { 'connected, but no answer in time (a silent drop)' }
         'NoConnect' { 'no connection at all (address blocked, server down, or no route)' }

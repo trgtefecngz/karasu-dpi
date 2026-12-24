@@ -1,5 +1,5 @@
 // The small panel: the state, one big button, four fields and two quick choices.
-import { Dot, Dropdown, Hint, Icon, Icons, Kf, Label, Link, Look, Menu, MenuKind, Press, Segmented, TextButton, Tone } from "theme.slint";
+import { Dot, Dropdown, Hint, Icon, Icons, Kf, Label, Link, Look, Menu, MenuKind, Press, Segmented, TextButton, Tone, WaitDot } from "theme.slint";
 import { Action, App, Jump } from "app.slint";
 
 component Quad inherits Press {
@@ -8,6 +8,7 @@ component Quad inherits Press {
     in property <string> detail;
     in property <Tone> tone;
     in property <bool> menu;
+    in property <bool> waiting;
     height: 68px;
     ring-radius: 9px;
     label: caption + ": " + value + ", " + detail;
@@ -26,7 +27,8 @@ component Quad inherits Press {
             }
             VerticalLayout {
                 alignment: center;
-                Dot { tone: root.tone; }
+                if !root.waiting : Dot { tone: root.tone; }
+                if root.waiting : WaitDot { }
             }
         }
         HorizontalLayout {
@@ -62,6 +64,17 @@ export component Compact inherits VerticalLayout {
         VerticalLayout {
             alignment: center;
             Rectangle {
+                // A ring that leaves the shield, again and again, while a connection is being made.
+                if App.open && App.busy && Kf.motion : Rectangle {
+                    property <float> way: mod(animation-tick(), 1300ms) / 1300ms;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: 42px + 16px * way;
+                    height: self.width;
+                    border-radius: 10px + 6px * way;
+                    border-width: 1.5px;
+                    border-color: Kf.tone(App.tone).with-alpha(0.75 * (1 - way));
+                }
                 width: 42px;
                 height: 42px;
                 border-radius: 10px;
@@ -153,6 +166,7 @@ export component Compact inherits VerticalLayout {
             value: App.sites-value;
             detail: "Manage sites";
             tone: App.sites-tone;
+            waiting: App.waiting-for.sites;
             clicked => { App.show-tab(0); }
         }
         dns := Quad {
@@ -163,6 +177,7 @@ export component Compact inherits VerticalLayout {
             value: App.dns-value;
             detail: App.dns-detail;
             tone: App.dns-tone;
+            waiting: App.waiting-for.dns;
             menu: true;
             enabled: App.can-change;
             clicked => {
@@ -180,6 +195,7 @@ export component Compact inherits VerticalLayout {
             value: App.method-value;
             detail: App.method-detail;
             tone: App.method-tone;
+            waiting: App.waiting-for.method;
             menu: true;
             enabled: App.can-change;
             clicked => {
@@ -227,7 +243,13 @@ export component Compact inherits VerticalLayout {
         height: 34px;
         spacing: 8px;
         VerticalLayout { alignment: center; Icon { source: Icons.globe; size: 15px; } }
-        Label { text: "Mode"; horizontal-stretch: 1; font-weight: 500; }
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 6px;
+            Label { text: "Mode"; font-weight: 500; }
+            if App.waiting-for.mode : VerticalLayout { alignment: center; WaitDot { } }
+            Rectangle { horizontal-stretch: 1; }
+        }
         VerticalLayout {
             alignment: center;
             Segmented {

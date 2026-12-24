@@ -1,13 +1,14 @@
 //! Console probe: TCP connect + TLS handshake to `host:443`, classified into a small result
 //! set, so a developer can see from the command line whether a strategy gets through a DPI.
 
+use crate::auto::dns_rounds::Shot;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection};
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,10 @@ pub enum ProbeResult {
     NoConnect,
     /// The host name did not resolve.
     DnsFail,
-    /// Anything else (certificate error, early close, protocol error).
+    /// Someone answered with a certificate that is not valid for the host: a block page, or a
+    /// fault of the site.
+    BadCert,
+    /// Anything else (early close, protocol error).
     TlsError,
 }
 
@@ -46,6 +50,7 @@ impl fmt::Display for ProbeResult {
             ProbeResult::Timeout => "Timeout",
             ProbeResult::NoConnect => "NoConnect",
             ProbeResult::DnsFail => "DnsFail",
+            ProbeResult::BadCert => "BadCert",
             ProbeResult::TlsError => "TlsError",
         })
     }
@@ -57,9 +62,30 @@ pub struct ProbeOutcome {
     pub ms: u128,
 }
 
+/// Refused certificates since the last [`log_refused_certificates`].
+static REFUSED: AtomicU32 = AtomicU32::new(0);
+
+/// Write one line for all certificates that probes refused since the last call. Without the names
+/// of the sites: they can be private.
+pub fn log_refused_certificates() {
+    if let Some(line) = refused_line(REFUSED.swap(0, Ordering::Relaxed)) {
+        tracing::info!("{line}");
+    }
+}
+
+fn refused_line(n: u32) -> Option<String> {
+    (n > 0).then(|| {
+        format!("{n} test connections got a certificate that does not belong to the site (a block page or a fault of the site; no proof of a block by itself)")
+    })
+}
+
 /// Map an I/O error to a probe result. A rustls error wrapped in an `io::Error` is a TLS error.
 pub fn classify_io(e: &std::io::Error) -> ProbeResult {
-    if e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) {
+    if let Some(e) = e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+        if matches!(e, rustls::Error::InvalidCertificate(_)) {
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            return ProbeResult::BadCert;
+        }
         return ProbeResult::TlsError;
     }
     match e.kind() {
@@ -215,15 +241,19 @@ fn probe_inner(host: &str, timeout: Duration, start: Instant) -> ProbeResult {
         Some(a) if !a.is_empty() => interleave_families(a),
         _ => return ProbeResult::DnsFail,
     };
+    match connect_any(&addrs, deadline) {
+        Ok(mut sock) => handshake(&mut sock, host, deadline),
+        Err(r) => r,
+    }
+}
+
+/// Complete a TLS handshake for `host` on an open connection.
+fn handshake(sock: &mut TcpStream, host: &str, deadline: Instant) -> ProbeResult {
     let Ok(name) = ServerName::try_from(host.to_owned()) else {
         return ProbeResult::TlsError;
     };
     let Ok(cfg) = tls_config() else {
         return ProbeResult::TlsError;
-    };
-    let mut sock = match connect_any(&addrs, deadline) {
-        Ok(s) => s,
-        Err(r) => return r,
     };
     let Ok(mut conn) = ClientConnection::new(cfg, name) else {
         return ProbeResult::TlsError;
@@ -236,7 +266,7 @@ fn probe_inner(host: &str, timeout: Duration, start: Instant) -> ProbeResult {
         {
             return ProbeResult::TlsError;
         }
-        if let Err(e) = conn.complete_io(&mut sock) {
+        if let Err(e) = conn.complete_io(sock) {
             return classify_io(&e);
         }
     }
@@ -284,6 +314,14 @@ fn probe_large_to(
     start: Instant,
 ) -> ProbeResult {
     let deadline = start + timeout;
+    match connect_any(addrs, deadline) {
+        Ok(mut sock) => large_hello(&mut sock, host, deadline),
+        Err(r) => r,
+    }
+}
+
+/// Send the browser-sized hello on an open connection and look at the answer.
+fn large_hello(sock: &mut TcpStream, host: &str, deadline: Instant) -> ProbeResult {
     // Real random values and a real X25519 public key, so an ordinary server answers normally.
     let mut random = [0u8; 32];
     let mut session_id = [0u8; 32];
@@ -301,10 +339,6 @@ fn probe_large_to(
         return ProbeResult::TlsError;
     };
     let hello = crate::proto::tls::probe_client_hello(host, &random, &session_id, &key);
-    let mut sock = match connect_any(addrs, deadline) {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
     let Some(left) = remaining(deadline) else {
         return ProbeResult::Timeout;
     };
@@ -331,6 +365,41 @@ fn probe_large_to(
         }
     }
     classify_reply(&got[..n])
+}
+
+/// Open `host` at these addresses and nowhere else: the plain handshake with the certificate
+/// checked, then the browser-sized hello. The first address that takes a connection is used.
+/// Each connection has `timeout` for itself.
+pub fn open_at(host: &str, addresses: &[IpAddr], timeout: Duration) -> Shot {
+    let mut shot = Shot {
+        result: ProbeResult::NoConnect,
+        connect_ms: 0,
+        flows: Vec::new(),
+    };
+    for ip in addresses {
+        let to = SocketAddr::new(*ip, 443);
+        let start = Instant::now();
+        let Ok(mut sock) = TcpStream::connect_timeout(&to, timeout) else {
+            continue;
+        };
+        shot.connect_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let port = |s: &TcpStream| s.local_addr().map_or(0, |a| a.port());
+        shot.flows.push((port(&sock), to));
+        shot.result = handshake(&mut sock, host, start + timeout);
+        if shot.result == ProbeResult::Ok {
+            let start = Instant::now();
+            shot.result = match TcpStream::connect_timeout(&to, timeout) {
+                Ok(mut sock) => {
+                    shot.flows.push((port(&sock), to));
+                    large_hello(&mut sock, host, start + timeout)
+                }
+                // It took one a moment ago.
+                Err(_) => ProbeResult::Timeout,
+            };
+        }
+        break;
+    }
+    shot
 }
 
 #[cfg(test)]

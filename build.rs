@@ -42,6 +42,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-link-arg=/DELAYLOAD:WinDivert.dll");
     println!("cargo:rustc-link-arg=delayimp.lib");
+    // One function of advapi32.dll lives in CRYPTBASE.dll. Named directly, Windows looks that file up
+    // beside the exe before the first line of ours runs; delayed, `platform::harden` comes first.
+    println!("cargo:rustc-link-arg=/DELAYLOAD:advapi32.dll");
 
     // Windows' own DLLs come from System32 only, never from the folder the exe was downloaded to:
     // any program can put a file there, and ours runs elevated.

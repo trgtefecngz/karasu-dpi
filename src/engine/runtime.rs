@@ -7,12 +7,15 @@ use super::stats::{Stats, StatsSnapshot};
 use super::targets::TargetIps;
 use super::udp::{HopTable, UdpEngine};
 use super::{EngineOptions, StrategyId};
-use crate::config::DnsChoice;
+use crate::config::{DnsChoice, DnsProvider};
 use crate::dns::breaker::FailoverResolver;
 use crate::dns::intercept::{DnsInterceptor, DnsStats};
 use crate::platform::driver;
 use anyhow::{Context, Result};
 use std::fmt;
+use lru::LruCache;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -41,6 +44,13 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const INVALID_HANDLE: isize = -1;
 /// After the UDP handle failed to open, the next attempt (and its warning) waits this long.
 const UDP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Least time between two attempts to start Secure DNS after the engine came up without it.
+const DNS_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// See [`Engine::learn_targets`].
+const LEARNED_FOR: Duration = Duration::from_secs(60);
+/// Connections remembered as rewritten.
+const REWRITTEN_KEPT: NonZeroUsize = NonZeroUsize::new(512).unwrap();
 
 /// May the UDP handle be opened again? Always when it has not failed; after a failure only once
 /// [`UDP_RETRY_INTERVAL`] has passed. Without this every `set_options` call (auto-select makes
@@ -191,6 +201,30 @@ struct Shared {
     target_ips: TargetIps,
     /// Hop counts learned from SYN-ACKs, shared with the UDP handle.
     hops: HopTable,
+    /// The last connections whose first message was rewritten, by local port and remote address:
+    /// with which strategy, and when. Only a record; it changes no packet.
+    rewritten: Rewritten,
+}
+
+struct Rewritten(Mutex<LruCache<(u16, SocketAddr), (StrategyId, Instant)>>);
+
+impl Rewritten {
+    fn new() -> Rewritten {
+        Rewritten(Mutex::new(LruCache::new(REWRITTEN_KEPT)))
+    }
+
+    /// `packet` is the outbound one that was rewritten.
+    fn note(&self, strategy: StrategyId, packet: &[u8]) {
+        if let Ok(v) = super::inject::view(packet) {
+            let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            known.put((v.sport, SocketAddr::new(v.dst, v.dport)), (strategy, Instant::now()));
+        }
+    }
+
+    fn since(&self, local_port: u16, to: SocketAddr, since: Instant) -> Option<StrategyId> {
+        let known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        known.peek(&(local_port, to)).filter(|(_, at)| *at >= since).map(|(s, _)| *s)
+    }
 }
 
 impl Shared {
@@ -247,13 +281,70 @@ impl LogLimiter {
 pub struct Engine {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    dns: Option<DnsInterceptor>,
+    dns: Arc<Late<DnsInterceptor>>,
+    /// What the engine runs with, for a DNS part that starts later.
+    dns_opts: Arc<Mutex<EngineOptions>>,
     /// Set on shutdown: the DNS warm-up thread resolves no further name after it.
     warm_stop: Arc<AtomicBool>,
     /// The UDP handle: present only while a UDP feature is on and it could be opened.
     udp: Mutex<Option<UdpEngine>>,
     /// When the last UDP open failed (cleared by a success or when UDP is no longer wanted).
     udp_failed_at: Mutex<Option<Instant>>,
+}
+
+/// A part of the engine that may not be there at the start and is tried again in the background.
+/// Asking the providers happens outside its lock; opening the handles happens under it, so that
+/// nothing gets in after `close`.
+struct Late<T>(Mutex<LateState<T>>);
+
+struct LateState<T> {
+    part: Option<T>,
+    /// When the last attempt ended without it.
+    failed_at: Instant,
+    trying: bool,
+    closed: bool,
+}
+
+impl<T> Late<T> {
+    fn new(part: Option<T>, now: Instant) -> Late<T> {
+        Late(Mutex::new(LateState { part, failed_at: now, trying: false, closed: false }))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LateState<T>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.lock().part.as_ref().map(f)
+    }
+
+    /// May the caller try to start it now? If so, `finish` must follow.
+    fn claim(&self, now: Instant) -> bool {
+        let mut s = self.lock();
+        let due = s.part.is_none()
+            && !s.trying
+            && !s.closed
+            && now.saturating_duration_since(s.failed_at) >= DNS_RETRY_INTERVAL;
+        s.trying |= due;
+        due
+    }
+
+    /// The end of an attempt. `start` runs only while the engine is still wanted, and `close`
+    /// waits for it, so nothing it opens is left behind.
+    fn finish(&self, now: Instant, start: impl FnOnce() -> Option<T>) {
+        let mut s = self.lock();
+        s.trying = false;
+        s.failed_at = now;
+        if !s.closed && s.part.is_none() {
+            s.part = start();
+        }
+    }
+
+    fn close(&self) -> Option<T> {
+        let mut s = self.lock();
+        s.closed = true;
+        s.part.take()
+    }
 }
 
 impl Engine {
@@ -287,6 +378,7 @@ impl Engine {
             opts: RwLock::new(Arc::new(Prepared::new(&opts))),
             target_ips: TargetIps::new(),
             hops: HopTable::new(),
+            rewritten: Rewritten::new(),
         });
         let loop_shared = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
@@ -305,7 +397,8 @@ impl Engine {
                 Ok(Engine {
                     shared,
                     thread: Some(thread),
-                    dns,
+                    dns: Arc::new(Late::new(dns, Instant::now())),
+                    dns_opts: Arc::new(Mutex::new(opts.clone())),
                     warm_stop,
                     udp: Mutex::new(udp),
                     udp_failed_at: Mutex::new(udp_failed_at),
@@ -343,21 +436,24 @@ impl Engine {
     /// joined) and a new one is opened; with no UDP feature there is none. A UDP handle that
     /// cannot be opened is logged and UDP then simply passes.
     pub fn set_options(&self, opts: EngineOptions) {
-        if let Some(dns) = &self.dns {
-            dns.set_targets(opts.targets.clone());
-        }
+        // First, so an attempt that starts now does not come up with the old sites.
+        self.dns_opts.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&opts);
+        self.dns.get(|dns| dns.set_targets(opts.targets.clone()));
         let prepared = Arc::new(Prepared::new(&opts));
-        *self
-            .shared
-            .opts
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = prepared;
-        self.update_udp(&opts);
-        tracing::info!(
-            "engine options updated: strategy={} mode={:?}",
-            opts.strategy,
-            opts.mode
+        let old = std::mem::replace(
+            &mut *self
+                .shared
+                .opts
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            Arc::clone(&prepared),
         );
+        // Also without a change: this reopens a UDP handle that failed.
+        self.update_udp(&opts);
+        if !prepared.acts_like(&old) {
+            let strategy = if opts.paused { "none (pass-through)" } else { opts.strategy.as_str() };
+            tracing::info!("engine options updated: strategy={strategy} mode={:?}", opts.mode);
+        }
     }
 
     /// Bring the UDP handle in line with `opts`. A failed open is not retried (nor warned about)
@@ -397,7 +493,7 @@ impl Engine {
 
     /// Counters of the DNS interceptor, if it is running.
     pub fn dns_stats(&self) -> Option<DnsStats> {
-        self.dns.as_ref().map(DnsInterceptor::stats)
+        self.dns.get(DnsInterceptor::stats)
     }
 
     /// The currently installed packet strategy; `None` means packet pass-through.
@@ -411,18 +507,55 @@ impl Engine {
     }
 
     pub fn dns_loop_running(&self) -> bool {
-        self.dns.as_ref().is_some_and(DnsInterceptor::is_running)
+        self.dns.get(DnsInterceptor::is_running) == Some(true)
     }
 
+    /// The strategy with which the first message of this connection was rewritten, if it was
+    /// since `since` (a local port can be used again).
+    pub fn rewrote(&self, local_port: u16, to: SocketAddr, since: Instant) -> Option<StrategyId> {
+        self.shared.rewritten.since(local_port, to, since)
+    }
+
+    /// These addresses belong to sites on the list, for a short while. The interceptor learns
+    /// that from the lookups it answers; a comparison of providers looks names up past it.
+    pub fn learn_targets(&self, addresses: &[std::net::IpAddr]) {
+        for ip in addresses {
+            self.shared.target_ips.insert(*ip, LEARNED_FOR);
+        }
+    }
+
+    /// Use this Secure DNS provider from now on; false when that is not possible.
+    pub fn prefer_dns(&self, provider: DnsProvider, latency_ms: u64) -> bool {
+        self.dns.get(|d| d.prefer(provider.name(), latency_ms)) == Some(true)
+    }
+
+    /// Let Secure DNS look after itself. When it could not start (a server name that did not
+    /// resolve yet, a handle that could not be opened), try again; that happens in a thread of its
+    /// own, because it takes seconds.
     pub fn poll_dns(&self) {
-        if let Some(dns) = &self.dns {
-            dns.poll_resolver();
+        if self.dns.get(DnsInterceptor::poll_resolver).is_some() {
+            return;
+        }
+        let now_wanted = Arc::clone(&self.dns_opts);
+        let opts = move || now_wanted.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if opts().dns == DnsChoice::Off || !self.dns.claim(Instant::now()) {
+            return;
+        }
+        let (dns, ips, stop) =
+            (Arc::clone(&self.dns), self.shared.target_ips.clone(), Arc::clone(&self.warm_stop));
+        let spawned = std::thread::Builder::new().name("karasu-dns-start".into()).spawn(move || {
+            let resolver = catch_unwind(AssertUnwindSafe(|| prepare_dns(&opts(), Some(&stop)))).unwrap_or(None);
+            // The sites may have changed while the providers were asked.
+            dns.finish(Instant::now(), || start_dns(resolver, &opts(), &ips, &stop));
+        });
+        if spawned.is_err() {
+            self.dns.finish(Instant::now(), || None);
         }
     }
 
     /// The resolver changed or recovered; remove stale Windows DNS answers before rechecking.
     pub fn refresh_dns_targets(&self, targets: &[String]) {
-        if self.dns.is_some() {
+        if self.dns.get(|_| ()).is_some() {
             let _ = crate::dns::flush_resolver_cache();
             warm_targets(targets, &self.warm_stop);
         }
@@ -435,13 +568,13 @@ impl Engine {
         let loop_alive = self.packet_loop_running();
         engine_alive(
             loop_alive,
-            self.dns.as_ref().map(DnsInterceptor::is_running),
+            self.dns.get(DnsInterceptor::is_running),
         )
     }
 
     fn shutdown(&mut self) {
         self.warm_stop.store(true, Ordering::SeqCst);
-        if let Some(dns) = self.dns.take() {
+        if let Some(dns) = self.dns.close() {
             dns.stop();
         }
         if let Some(udp) = self
@@ -650,7 +783,9 @@ fn run_loop(shared: Arc<Shared>) {
                         }
                     }
                 }
-                if sent == 0 {
+                if sent > 0 {
+                    shared.rewritten.note(opts.strategy, data);
+                } else {
                     // Nothing got out: fall back to the original so the flow is not stalled.
                     if let Err(e) = shared.handle.send(data, &addr) {
                         shared.stats.inc_errors();
@@ -666,6 +801,7 @@ fn run_loop(shared: Arc<Shared>) {
     }
     tracing::debug!("engine loop exited");
 }
+
 
 /// The packet processor of the TCP loop: shares the target IPs and mirrors learned hops into the
 /// table the UDP handle reads.
@@ -783,7 +919,9 @@ fn start_dns(
 
 #[cfg(test)]
 mod tests {
-    use super::{claim_warm_slot, engine_alive, udp_retry_due, warm_loop, UDP_RETRY_INTERVAL};
+    use super::{Late, DNS_RETRY_INTERVAL};
+    use super::{claim_warm_slot, engine_alive, udp_retry_due, warm_loop, Rewritten, UDP_RETRY_INTERVAL};
+    use crate::engine::StrategyId;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -804,6 +942,30 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_part_is_tried_again_and_never_after_the_end() {
+        let t = Instant::now();
+        let late: Late<u8> = Late::new(None, t);
+        assert!(!late.claim(t), "it has just failed");
+        let t = t + DNS_RETRY_INTERVAL;
+        assert!(late.claim(t));
+        assert!(!late.claim(t), "one attempt at a time");
+        late.finish(t, || None);
+        assert!(!late.claim(t + DNS_RETRY_INTERVAL / 2));
+        let t = t + DNS_RETRY_INTERVAL;
+        assert!(late.claim(t));
+        late.finish(t, || Some(7));
+        assert_eq!(late.get(|n| *n), Some(7));
+        assert!(!late.claim(t + DNS_RETRY_INTERVAL * 9), "it is there");
+        assert_eq!(late.close(), Some(7));
+        // An attempt that is under way when the engine stops opens nothing.
+        let late: Late<u8> = Late::new(None, t);
+        assert!(late.claim(t + DNS_RETRY_INTERVAL));
+        assert_eq!(late.close(), None);
+        late.finish(t, || panic!("started after the end"));
+        assert!(!late.claim(t + DNS_RETRY_INTERVAL * 9));
+    }
+
+    #[test]
     fn warm_loop_stops_before_every_name() {
         let names: Vec<String> = ["a.com", "b.com", "c.com"].map(String::from).to_vec();
         let stop = AtomicBool::new(false);
@@ -819,6 +981,22 @@ mod tests {
         assert_eq!((n, seen), (1, vec!["a.com".to_string()]));
         // Already stopped: no name at all.
         assert_eq!(warm_loop(&names, &stop, |_| panic!("resolved")), 0);
+    }
+
+    #[test]
+    fn a_rewritten_connection_is_known_by_its_port_and_address() {
+        // IPv4 and TCP headers: 192.0.2.7:50000 to 203.0.114.9:443, one byte of data.
+        let mut p = vec![0x45, 0, 0, 41, 0, 0, 0x40, 0, 64, 6, 0, 0, 192, 0, 2, 7, 203, 0, 114, 9];
+        p.extend([0xC3, 0x50, 0x01, 0xBB, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x18, 0, 0, 0, 0, 0, 0, 0x16]);
+        let before = Instant::now();
+        let r = Rewritten::new();
+        r.note(StrategyId::FakeTtl, &p);
+        let to = "203.0.114.9:443".parse().unwrap();
+        assert_eq!(r.since(50000, to, before), Some(StrategyId::FakeTtl));
+        assert_eq!(r.since(50001, to, before), None);
+        assert_eq!(r.since(50000, "203.0.114.8:443".parse().unwrap(), before), None);
+        assert_eq!(r.since(50000, to, Instant::now() + Duration::from_secs(1)), None, "an older one");
+        r.note(StrategyId::FakeTtl, &p[..10]);
     }
 
     #[test]

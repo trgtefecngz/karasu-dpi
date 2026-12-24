@@ -7,6 +7,7 @@
 
 use std::io::Read;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 use std::time::Duration;
 
@@ -49,6 +50,27 @@ impl std::error::Error for ProviderFailure {}
 pub struct DohClient {
     client: Client,
     url: Url,
+    /// A refused certificate was logged; once is enough.
+    refused: AtomicBool,
+}
+
+/// Is a refused certificate the reason of this error?
+fn certificate_refused(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(e);
+    while let Some(e) = cause {
+        // An `io::Error` hides the error it carries from `source`.
+        let inner = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|e| e.get_ref())
+            .map(|e| e as &(dyn std::error::Error + 'static));
+        if [Some(e), inner].into_iter().flatten().any(|e| {
+            matches!(e.downcast_ref::<rustls::Error>(), Some(rustls::Error::InvalidCertificate(_)))
+        }) {
+            return true;
+        }
+        cause = inner.or_else(|| e.source());
+    }
+    false
 }
 
 impl std::fmt::Debug for DohClient {
@@ -106,7 +128,39 @@ impl DohClient {
             builder = builder.resolve_to_addrs(name, &addrs);
         }
         let client = builder.build().context("cannot build HTTPS client")?;
-        Ok(DohClient { client, url })
+        Ok(DohClient { client, url, refused: AtomicBool::new(false) })
+    }
+
+    /// The IPv4 addresses of `host`; an error when there is none.
+    pub fn addresses(&self, host: &str) -> Result<Vec<std::net::IpAddr>> {
+        let ips = self.lookup(host)?;
+        if ips.is_empty() {
+            bail!("the answer has no IPv4 address");
+        }
+        Ok(ips)
+    }
+
+    /// The IPv4 addresses in the answer, which can be none; an error only without an answer.
+    pub fn lookup(&self, host: &str) -> Result<Vec<std::net::IpAddr>> {
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::{Name, RData, RecordType};
+        use std::str::FromStr;
+        let mut q = Message::query();
+        q.metadata.id = 0x4b44;
+        q.metadata.recursion_desired = true;
+        let name = Name::from_str(&format!("{}.", host.trim_end_matches('.'))).context("bad host name")?;
+        q.add_query(Query::query(name, RecordType::A));
+        let answer = self.resolve(&q.to_vec().context("cannot build the DNS query")?)?;
+        let msg = Message::from_vec(&answer).context("bad DNS answer")?;
+        let ips: Vec<std::net::IpAddr> = msg
+            .answers
+            .iter()
+            .filter_map(|r| match &r.data {
+                RData::A(a) => Some(std::net::IpAddr::V4(a.0)),
+                _ => None,
+            })
+            .collect();
+        Ok(ips)
     }
 
     /// Resolve a DNS query in wire format. The query goes out with id 0 (RFC 8484 section 4.1)
@@ -122,7 +176,16 @@ impl DohClient {
             .body(wire_query.clone())
             .send()
             .map_err(|e| {
-                anyhow::Error::new(TransportFailure(format!("DoH request failed: {}", e.without_url())))
+                let refused = certificate_refused(&e);
+                if refused && !self.refused.swap(true, Ordering::Relaxed) {
+                    // Not the address: a custom one can carry a private token.
+                    tracing::warn!("dns: a DoH server showed a certificate that is not valid for it");
+                }
+                anyhow::Error::new(TransportFailure(format!(
+                    "DoH request failed: {}{}",
+                    e.without_url(),
+                    if refused { " (certificate refused)" } else { "" }
+                )))
             })?;
         let status = resp.status();
         let ctype = resp

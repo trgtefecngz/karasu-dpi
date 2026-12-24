@@ -15,15 +15,15 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 use super::{paths, secure};
 
-const DLL_NAME: &str = "WinDivert.dll";
-const SYS_NAME: &str = "WinDivert64.sys";
+const DLL_NAME: &str = paths::DRIVER_DLL;
+const SYS_NAME: &str = paths::DRIVER_SYS;
 
 static DLL_BYTES: &[u8] = include_bytes!("../../third_party/windivert/WinDivert.dll");
 static SYS_BYTES: &[u8] = include_bytes!("../../third_party/windivert/WinDivert64.sys");
 
 /// Extract the embedded files into `dir`, rewriting only missing or hash-mismatching files.
 pub fn ensure_extracted_to(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    secure::create_dirs(dir)?;
     remove_stale_old_files(dir);
     for (name, bytes) in [(DLL_NAME, DLL_BYTES), (SYS_NAME, SYS_BYTES)] {
         let path = dir.join(name);
@@ -41,7 +41,7 @@ pub fn ensure_extracted_to(dir: &Path) -> Result<()> {
 fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let pid = std::process::id();
     let path = dir.join(name);
-    let tmp = dir.join(format!("{name}.{pid}.tmp"));
+    let tmp = dir.join(paths::driver_tmp(name, pid));
     {
         let mut f =
             std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
@@ -52,7 +52,7 @@ fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     if std::fs::rename(&tmp, &path).is_ok() {
         return Ok(());
     }
-    let old = dir.join(format!("{name}.old-{pid}"));
+    let old = dir.join(paths::driver_old(name, pid));
     let _ = std::fs::remove_file(&old);
     let moved = !path.exists() || std::fs::rename(&path, &old).is_ok();
     if moved && std::fs::rename(&tmp, &path).is_ok() {
@@ -107,6 +107,12 @@ fn wide(p: &Path) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+#[cfg(test)]
+pub(super) fn extract_and_load(dir: &Path) -> Result<()> {
+    ensure_extracted_to(dir)?;
+    load_dll(dir)
 }
 
 fn load_dll(dir: &Path) -> Result<()> {

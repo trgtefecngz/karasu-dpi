@@ -2,7 +2,7 @@
 //! gateway MAC, falling back to the ASN. The raw MAC never leaves this module (it is only hashed).
 //!
 //! Id forms: 16 hex chars (gateway MAC known), `asn:<n>` (no MAC), `unknown` (neither).
-//! Callers must pass only a *trusted* ASN (see `IspInfo::trusted_asn`).
+//! Callers must pass only an ASN from the main provider (see `IspInfo::https_asn`).
 
 use sha2::{Digest, Sha256};
 
@@ -55,13 +55,13 @@ pub fn net_id_from(mac: Option<[u8; 6]>, asn: Option<u32>) -> NetId {
 }
 
 /// Like [`current`], with the kind.
-pub fn current_id(trusted_asn: Option<u32>) -> NetId {
-    net_id_from(gateway_mac(), trusted_asn)
+pub fn current_id(https_asn: Option<u32>) -> NetId {
+    net_id_from(gateway_mac(), https_asn)
 }
 
 /// Id of the current network. Never panics; falls back as described in the module docs.
-pub fn current(trusted_asn: Option<u32>) -> String {
-    netid_from(gateway_mac(), trusted_asn)
+pub fn current(https_asn: Option<u32>) -> String {
+    netid_from(gateway_mac(), https_asn)
 }
 
 /// MAC of the IPv4 default gateway, if it can be determined (it must be in the neighbour
@@ -94,47 +94,124 @@ pub struct Link {
 /// Windows guards that as location data.
 #[cfg(windows)]
 pub fn current_link() -> Option<Link> {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetIfEntry2, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_WWANPP, IF_TYPE_WWANPP2,
-        MIB_IF_ROW2,
-    };
     let (mac, if_index) = gateway()?;
-    // SAFETY: all-zero is valid for this plain struct, the index names the row to fill, and the
-    // pointer is valid for the call.
-    let kind = unsafe {
-        let mut row: MIB_IF_ROW2 = std::mem::zeroed();
-        row.InterfaceIndex = if_index;
-        if GetIfEntry2(&mut row) == 0 {
-            row.Type
-        } else {
-            0
-        }
-    };
     Some(Link {
         id: netid_from(Some(mac), None),
+        kind: adapter(if_index).kind,
+    })
+}
+
+/// The way to the Internet, also when there is no gateway to know the network by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub kind: LinkKind,
+    pub vpn: bool,
+}
+
+/// `None` when there is no way to the Internet at all. Local tables only.
+#[cfg(windows)]
+pub fn route() -> Option<Route> {
+    best_route().map(|(_, if_index)| adapter(if_index))
+}
+
+#[cfg(windows)]
+fn adapter(if_index: u32) -> Route {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+    // SAFETY: all-zero is valid for this plain struct, the index names the row to fill, and the
+    // pointer is valid for the call.
+    unsafe {
+        let mut row: MIB_IF_ROW2 = std::mem::zeroed();
+        row.InterfaceIndex = if_index;
+        if GetIfEntry2(&mut row) != 0 {
+            return adapter_kind(0, "");
+        }
+        let end = row.Description.iter().position(|c| *c == 0).unwrap_or(row.Description.len());
+        adapter_kind(row.Type, &String::from_utf16_lossy(&row.Description[..end]))
+    }
+}
+
+/// What an adapter is, from its type and the description its driver gives it.
+#[cfg(windows)]
+fn adapter_kind(kind: u32, description: &str) -> Route {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL,
+        IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2,
+    };
+    const VPN: [&str; 9] = ["vpn", "wireguard", "wintun", "tap-windows", "tap-win32", "nordlynx", "tailscale", "zerotier", "warp"];
+    let text = description.to_ascii_lowercase();
+    // Some lines are dialled from the PC with PPPoE; that is no VPN.
+    let tunnel = matches!(kind, IF_TYPE_TUNNEL | IF_TYPE_PROP_VIRTUAL) || kind == IF_TYPE_PPP && !text.contains("pppoe");
+    Route {
         kind: match kind {
             IF_TYPE_IEEE80211 => LinkKind::WiFi,
             IF_TYPE_ETHERNET_CSMACD => LinkKind::Ethernet,
             IF_TYPE_WWANPP | IF_TYPE_WWANPP2 => LinkKind::Mobile,
             _ => LinkKind::Other,
         },
-    })
+        vpn: tunnel || VPN.iter().any(|v| text.contains(v)),
+    }
 }
 
-/// The default gateway's MAC address and the interface it is on.
+/// Does the default gateway answer a ping? `None` without one. Many never do, so no answer does
+/// not mean that it is down. Its address does not leave this function.
 #[cfg(windows)]
-fn gateway() -> Option<([u8; 6], u32)> {
-    use std::ffi::c_void;
-    use std::mem::zeroed;
-    use std::ptr::{null, null_mut};
+pub fn gateway_answers(timeout: std::time::Duration) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetBestRoute2, GetIpNetTable2, MIB_IPFORWARD_ROW2, MIB_IPNET_TABLE2,
+        IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
     };
+    let (gw, _) = best_route()?;
+    if gw == [0, 0, 0, 0] {
+        return None;
+    }
+    let data = [0u8; 8];
+    // Room for one reply with the data, and the 8 bytes an ICMP error needs. As u64 for alignment.
+    let mut reply = [0u64; (std::mem::size_of::<ICMP_ECHO_REPLY>() + 32) / 8 + 1];
+    // SAFETY: valid pointers with their sizes, and the handle is closed once.
+    unsafe {
+        let icmp = IcmpCreateFile();
+        if icmp == INVALID_HANDLE_VALUE {
+            return Some(false);
+        }
+        let n = IcmpSendEcho(
+            icmp,
+            u32::from_ne_bytes(gw),
+            data.as_ptr().cast(),
+            data.len() as u16,
+            std::ptr::null(),
+            reply.as_mut_ptr().cast(),
+            std::mem::size_of_val(&reply) as u32,
+            timeout.as_millis() as u32,
+        );
+        IcmpCloseHandle(icmp);
+        // One reply whose status is `IP_SUCCESS`.
+        Some(n > 0 && (*reply.as_ptr().cast::<ICMP_ECHO_REPLY>()).Status == 0)
+    }
+}
+
+/// Stands for the way to the Internet: the next hop and the adapter. It tells networks apart that
+/// have no gateway address to know them by. Compare it only with one from the same run of the app.
+#[cfg(windows)]
+pub fn way() -> Option<u64> {
+    best_route().map(|(hop, if_index)| u64::from(u32::from_be_bytes(hop)) << 32 | u64::from(if_index))
+}
+
+#[cfg(not(windows))]
+pub fn way() -> Option<u64> {
+    None
+}
+
+/// The next hop towards the Internet (zeros when there is none on the way) and its interface.
+#[cfg(windows)]
+fn best_route() -> Option<([u8; 4], u32)> {
+    use std::mem::zeroed;
+    use std::ptr::null;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute2, MIB_IPFORWARD_ROW2};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 
     // Route lookup towards a public address; nothing is sent, the stack only consults its
     // routing table. 1.1.1.1 in network byte order.
-    let (gw, if_index) = unsafe {
+    unsafe {
         // SAFETY: all-zero is a valid bit pattern for these plain C structs/unions.
         let mut dest: SOCKADDR_INET = zeroed();
         dest.Ipv4.sin_family = AF_INET;
@@ -147,11 +224,24 @@ fn gateway() -> Option<([u8; 6], u32)> {
         if rc != 0 || route.NextHop.si_family != AF_INET {
             return None;
         }
-        (
+        Some((
             route.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
             route.InterfaceIndex,
-        )
+        ))
+    }
+}
+
+/// The default gateway's MAC address and the interface it is on.
+#[cfg(windows)]
+fn gateway() -> Option<([u8; 6], u32)> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        FreeMibTable, GetIpNetTable2, MIB_IPNET_TABLE2,
     };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    let (gw, if_index) = best_route()?;
     if gw == [0, 0, 0, 0] {
         return None; // on-link route, no gateway
     }
@@ -226,6 +316,17 @@ mod tests {
         assert_eq!(netid_from(None, Some(9121)), "asn:9121");
         assert_eq!(netid_from(None, None), "unknown");
         assert_eq!(netid_from(None, None), netid_from(None, None));
+    }
+
+    #[test]
+    fn a_vpn_is_told_from_a_line() {
+        let vpn = |kind, text| adapter_kind(kind, text).vpn;
+        assert!(vpn(53, "WireGuard Tunnel") && vpn(131, "Teredo") && vpn(23, "WAN Miniport (IKEv2)"));
+        assert!(vpn(6, "TAP-Windows Adapter V9") && vpn(6, "ExpressVPN TAP Adapter"));
+        assert!(!vpn(23, "WAN Miniport (PPPOE)") && !vpn(6, "Realtek PCIe GbE") && !vpn(71, "Intel(R) Wi-Fi 6"));
+        assert!(!vpn(6, "Hyper-V Virtual Ethernet Adapter") && !vpn(243, "Mobile Broadband"));
+        assert_eq!(adapter_kind(71, "x").kind, LinkKind::WiFi);
+        println!("route: {:?}, the router answers: {:?}", route(), gateway_answers(std::time::Duration::from_millis(500)));
     }
 
     #[test]

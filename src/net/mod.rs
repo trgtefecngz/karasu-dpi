@@ -3,6 +3,7 @@
 
 pub mod isp;
 pub mod netid;
+pub mod suffixes;
 
 use std::time::Duration;
 
@@ -21,12 +22,12 @@ pub fn info_report(timeout: Duration) -> (String, bool) {
                 info.asn,
                 info.org,
                 known,
-                if info.trusted {
+                if info.https_asn {
                     "https"
                 } else {
                     "secondary HTTPS provider (ordering only)"
                 },
-                netid::current(info.trusted_asn()),
+                netid::current(info.https_asn()),
             );
             (text, true)
         }

@@ -1,26 +1,7 @@
 //! Host names: cleaning what people type, and matching a host against a set of suffixes. The
 //! list itself is in [`crate::sites`].
 
-use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
-
-/// Write a file so that a crash leaves the old or the new content, never half of it.
-pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {}", path.display()));
-    }
-    Ok(())
-}
 
 /// Second-level labels that are registry suffixes under a country code (`com.tr`, `co.uk`).
 const SLD_LABELS: &[&str] = &[

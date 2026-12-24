@@ -93,6 +93,17 @@ pub struct Cache {
 struct DnsEntry {
     provider: DnsProvider,
     verified_at: u64,
+    /// When the providers were last compared here, if this one is the result. Version 26.12.2
+    /// neither writes nor misses these two.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    compared_at: u64,
+    /// Stands for the sites and the method they were compared with.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    compared_with: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize)]
@@ -120,6 +131,12 @@ pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// How old something from `at` is. A time in the future is from a clock that was wrong, so it is
+/// as old as can be: it would not grow old for a long while otherwise.
+pub fn age_secs(now: u64, at: u64) -> u64 {
+    if at > now + 300 { u64::MAX } else { now.saturating_sub(at) }
 }
 
 impl Cache {
@@ -165,13 +182,27 @@ impl Cache {
         if !valid_key(netid) || self.dns_provider(netid) == Some(provider) {
             return false;
         }
-        self.dns.insert(netid.to_owned(), DnsEntry { provider, verified_at: at });
+        // Another provider than the compared one: the comparison no longer speaks for it.
+        self.dns.insert(netid.to_owned(), DnsEntry { provider, verified_at: at, compared_at: 0, compared_with: 0 });
         while self.dns.len() > MAX_NETWORKS {
             let oldest = self.dns.iter().filter(|(k, _)| k.as_str() != netid)
                 .min_by_key(|(k, e)| (e.verified_at, *k)).map(|(k, _)| k.clone());
             if let Some(k) = oldest { self.dns.remove(&k); } else { break; }
         }
         true
+    }
+
+    /// This provider was compared with the others here and is the one to use.
+    pub fn compared_dns(&mut self, netid: &str, provider: DnsProvider, with: u64, at: u64) {
+        self.remember_dns(netid, provider, at);
+        if let Some(e) = self.dns.get_mut(netid) {
+            (e.verified_at, e.compared_at, e.compared_with) = (at, at, with);
+        }
+    }
+
+    /// When and with what the remembered provider was compared here.
+    pub fn dns_comparison(&self, netid: &str) -> Option<(u64, u64)> {
+        self.dns.get(netid).filter(|e| e.compared_at > 0).map(|e| (e.compared_at, e.compared_with))
     }
 
     /// [`Cache::put`] for an entry about which only the strategy is known.
@@ -191,6 +222,18 @@ impl Cache {
             e.isp_asn = isp_asn;
             e.verified_at = at;
         }
+    }
+
+    /// More is known about the sites of the entry for this strategy. Returns whether all of them
+    /// open. The caller saves.
+    pub fn update_sites(&mut self, netid: &str, strategy: StrategyId, sites: &[super::select::SiteResult]) -> bool {
+        use super::select::SiteState;
+        let complete = sites.iter().all(|s| matches!(s.state, SiteState::Open | SiteState::Opened));
+        if let Some(e) = self.map.get_mut(netid).filter(|e| e.strategy == strategy) {
+            e.sites = sites.to_vec();
+            e.complete = complete;
+        }
+        complete
     }
 
     /// Store a result. Returns false (and stores nothing) for an invalid network id such as
@@ -225,10 +268,6 @@ impl Cache {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
         // A file we write must fit the next load's byte limit. For oversized histories,
         // keep older strategies as hints; their next connection measures all sites anew.
         let mut persisted = self.map.clone();
@@ -256,15 +295,7 @@ impl Cache {
             };
             *entry = Entry::of(entry.strategy, entry.isp_asn, entry.verified_at);
         };
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("replacing {}", path.display()));
-        }
-        Ok(())
+        crate::platform::secure::write_file(path, text.as_bytes())
     }
 }
 

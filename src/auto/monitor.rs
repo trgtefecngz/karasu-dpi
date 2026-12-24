@@ -21,8 +21,9 @@
 //! | `Failed`                           | try again by itself every 10 minutes (or at once on "try again") |
 //! | network id changed                 | re-detect the ISP, reselect, backoff and cooldown reset   |
 //! | user pressed "try again"           | reselect (manual: check), backoff reset                   |
-//! | `Offline`                          | engine and DNS stopped; only an explicit new connection restarts |
-//! | idle connectivity check (60 s)     | check only control hosts; failed check triggers a new selection |
+//! | no Internet (`Waiting`)            | engine and DNS stopped; look every 3 s, go on when it is back |
+//! | `Offline`                          | the wait was over; only an explicit new connection restarts |
+//! | idle connectivity check (60 s)     | control hosts only; one that fails twice leads to a confirming check, or to `Waiting` |
 //! | `NoneWorks` (auto)                 | reselect only when the backoff has run out (or the engine was restarted) |
 //! | Partial selection                  | fresh search after 24 hours |
 //! | other trigger (see [`trigger`])    | one confirming check; `Works` changes nothing, `Blocked` or `Broken` reselects |
@@ -34,13 +35,21 @@
 //!
 //! The check has no baseline, so a control that fails is reported
 //! as `Broken` (never `Offline`) and leads to a reselect; the baseline step of the selection
-//! (engine paused) can discover that no control answers. Before declaring Internet loss, the
-//! supervisor stops the engine and DNS and repeats control checks, with independent TCP checks
-//! to fixed IPs if DNS or the control hosts fail. One reachable control or a working IP connection
-//! prevents a false offline state.
+//! (engine paused) can discover that no control answers.
+//!
+//! # No Internet
+//!
+//! Then the engine and DNS are stopped and the state is `Waiting`. Every [`LOOK`] the control hosts
+//! are asked, and fixed IPs over TCP. An Internet that is back within [`LOSS_LIMIT`] continues the
+//! same connection: the method that worked is tried first. After that the loss is declared
+//! (`Offline`), and only the user connects again. A PC that has just started or woken up gets
+//! [`WAKE_LIMIT`], and time asleep does not count.
+//!
+//! When only the IPs answer, names or certificates are the trouble (dead DNS, a wrong clock). No
+//! search helps against that: the engine runs in pass-through (`NoneWorks`, [`Status::names_dead`]),
+//! and nothing is searched until a control host answers again.
 //!
 //! Auto rests in packet pass-through, with DNS interception retained, in NotBlocked and NoneWorks.
-//! Confirmed Internet loss stops both Auto and manual engines.
 //!
 //! # Symptoms
 //!
@@ -66,6 +75,13 @@
 //! changes additionally reopen the engine when Secure DNS is enabled to verify the new network.
 //! The selection budget figures exclude engine shutdown, startup and DNS readiness checks.
 //!
+//! # Secure DNS on Auto
+//!
+//! A quiet tick may run one round of the comparison in [`dns_rounds`]; three rounds make one. It
+//! runs on this thread, so the method cannot change in the middle of a round. It is due once per
+//! network and day, and when the sites or the method changed, never sooner than
+//! [`DNS_COMPARE_GAP`] after the last one.
+//!
 //! # Checks are rate-limited by construction
 //!
 //! Everything runs on one thread, so two checks never run in parallel (each probe may hold a DNS
@@ -79,7 +95,8 @@
 //! [`STOP_JOIN`]. Probes and the ISP lookup run on helper threads that the worker abandons the
 //! moment the flag is raised, so a check in flight (up to about `2T`) never delays stop.
 
-use crate::auto::cache::Cache;
+use crate::auto::cache::{age_secs, Cache};
+use crate::auto::dns_rounds::{self, Decision, Lab, Round, Seen, Why};
 use crate::auto::probe::{check_full, control_ok, Baseline, NetProber, ProbeVerdict, Prober};
 use crate::auto::select::{
     self, watched, Ask, EngineControl, SelectOutcome, Selection, SiteResult, SiteState,
@@ -88,10 +105,12 @@ use crate::cli::ProbeResult;
 use crate::config::{Config, DnsChoice, DnsProvider, IspChoice, Mode, StrategyChoice};
 use crate::dns::intercept::{DnsStats, ResolverReadiness};
 use crate::engine::{Engine, EngineOptions, StatsSnapshot, StrategyId};
+use crate::health::DnsSeen;
 use crate::net::isp::{self, IspInfo};
 use crate::net::netid::{self, NetId, NetIdKind};
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -105,6 +124,21 @@ pub const TICK: Duration = Duration::from_secs(15);
 pub const PERIODIC_CHECK: Duration = Duration::from_secs(10 * 60);
 /// A low-cost control-host check detects an idle PC losing its Internet connection.
 const CONNECTIVITY_CHECK: Duration = Duration::from_secs(60);
+/// Time between two looks while there is no Internet.
+pub const LOOK: Duration = Duration::from_secs(3);
+/// An Internet that is gone this long is a loss: the user has to connect again.
+pub const LOSS_LIMIT: Duration = Duration::from_secs(90);
+/// The same right after the start and after sleep, when the network is still coming up.
+pub const WAKE_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// One look counts at most this much towards the limits: a longer one was sleep.
+const LOOK_CAP: Duration = Duration::from_secs(15);
+/// This many looks in a row at which only IP connections work are more than a slow start.
+const NAMELESS_LOOKS: u32 = 5;
+/// So many times in a row the Internet came back only while the engine was off: then it is the
+/// engine, or something that does not get along with it, and not the line.
+const ENGINE_BLAMED: u32 = 4;
+/// Work that takes longer than this was interrupted by sleep.
+const LONGEST_WORK: Duration = Duration::from_secs(5 * 60);
 /// `rst_after_hello + hello_retransmits` must grow by this much inside [`SYMPTOM_WINDOW`] to
 /// count as symptoms.
 pub const SYMPTOM_THRESHOLD: u64 = 3;
@@ -139,6 +173,18 @@ pub const NET_FALLBACK_TICKS: u32 = 2;
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long `stop` waits for the worker: the engine's 3 s stop bound plus a margin.
 pub const STOP_JOIN: Duration = Duration::from_secs(5);
+/// Secure DNS that saw no lookup during this much time with other traffic is reported.
+pub const DNS_QUIET_AFTER: Duration = Duration::from_secs(60);
+/// Captured packets in one tick that count as other traffic.
+const DNS_TRAFFIC: u64 = 5;
+/// A comparison of the Secure DNS providers is repeated after this long (seconds).
+pub const DNS_COMPARE_SECS: u64 = 24 * 60 * 60;
+/// Least time between two comparisons, also when sites, method or network change.
+pub const DNS_COMPARE_GAP: Duration = Duration::from_secs(10 * 60);
+/// Rounds further apart than this do not belong together.
+const DNS_COMPARE_LIMIT: Duration = Duration::from_secs(10 * 60);
+/// The same after one that led to nothing.
+const DNS_UNCLEAR_GAP: Duration = Duration::from_secs(60 * 60);
 /// Longest wait for an ISP lookup (two HTTP requests of up to 4 s each, plus a margin).
 const ISP_WAIT: Duration = Duration::from_secs(10);
 /// A probe helper gets this much time beyond the probe's own timeout.
@@ -222,6 +268,29 @@ impl SymptomWindow {
     }
 }
 
+/// Watches whether lookups reach Secure DNS at all. Only time with other traffic counts: an idle
+/// PC looks nothing up. The app's own checks look names up too, so on a PC where interception
+/// sees anything, the count is above zero almost at once.
+#[derive(Debug, Default)]
+pub struct DnsWatch {
+    last: Option<(Duration, u64)>,
+    busy: Duration,
+}
+
+impl DnsWatch {
+    /// One look at monotonic time `at`: is Secure DNS ready, and how many packets were captured
+    /// and lookups seen since the engine started? Returns whether to say that none comes.
+    pub fn look(&mut self, at: Duration, ready: bool, packets: u64, lookups: u64) -> bool {
+        if let Some((before, old)) = self.last.replace((at, packets)) {
+            if ready && packets.saturating_sub(old) >= DNS_TRAFFIC {
+                // A longer gap was sleep, not traffic.
+                self.busy += at.saturating_sub(before).min(TICK);
+            }
+        }
+        lookups == 0 && self.busy >= DNS_QUIET_AFTER
+    }
+}
+
 /// Pure trigger decision, in priority order: network change, clock jump, symptoms, periodic.
 /// `window_symptoms` is the sum over the rolling window (0 while a cooldown ignores symptoms).
 pub fn trigger(
@@ -287,6 +356,9 @@ pub const fn worst_case_recovery_common_ms(timeout_ms: u64, settle_ms: u64) -> u
     tick + lead + selection
 }
 
+/// The reason of a [`State::Failed`] in which the engine itself is fine.
+pub const ENGINE_IN_THE_WAY: &str = "the Internet works only while the engine is off";
+
 // ---------------------------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------------------------
@@ -306,7 +378,10 @@ pub enum State {
     NotBlocked,
     /// No strategy opens any blocked site (auto), or the chosen strategy does not (manual).
     NoneWorks,
-    /// Confirmed Internet loss: all engine handles are closed. Wait for an explicit connect.
+    /// No Internet at the moment: all engine handles are closed, and the connection goes on when
+    /// it is back in time.
+    Waiting,
+    /// The Internet stayed away: all engine handles are closed. Wait for an explicit connect.
     Offline,
     /// The engine cannot start, died twice in a short time, or the worker panicked. It is
     /// retried every [`FAILED_RETRY`]; "try again" restarts at once.
@@ -322,6 +397,7 @@ impl fmt::Display for State {
             State::Active => f.write_str("active"),
             State::NotBlocked => f.write_str("not-blocked"),
             State::NoneWorks => f.write_str("none-works"),
+            State::Waiting => f.write_str("waiting for the Internet"),
             State::Offline => f.write_str("offline"),
             State::Failed(m) => write!(f, "failed ({m})"),
         }
@@ -341,6 +417,10 @@ pub struct Status {
     pub mode: Mode,
     /// Unix seconds when the state or strategy last changed.
     pub since: u64,
+    /// Secure DNS is ready and there is traffic, but no lookup reaches it.
+    pub dns_quiet: bool,
+    /// The Internet answers, but no ordinary secure page opens: a wrong clock, or dead DNS.
+    pub names_dead: bool,
 }
 
 /// Actual packet processing, independent of the selection or connection phase.
@@ -368,6 +448,10 @@ pub enum DnsActivity {
 pub struct RuntimeStatus {
     pub packets: PacketActivity,
     pub dns: DnsActivity,
+    /// Secure DNS is ready and there is traffic, but no lookup reaches it.
+    pub dns_quiet: bool,
+    /// See [`Status::names_dead`].
+    pub names_dead: bool,
 }
 
 impl RuntimeStatus {
@@ -379,6 +463,8 @@ impl RuntimeStatus {
             } else {
                 DnsActivity::Off
             },
+            dns_quiet: false,
+            names_dead: false,
         }
     }
 }
@@ -413,6 +499,16 @@ pub trait EngineApi: Send {
         self.dns_stats().is_some()
     }
     fn poll_dns(&self) {}
+    /// See [`Engine::rewrote`].
+    fn rewrote(&self, _local_port: u16, _to: SocketAddr, _since: Instant) -> Option<StrategyId> {
+        None
+    }
+    /// See [`Engine::learn_targets`].
+    fn learn_targets(&self, _addresses: &[std::net::IpAddr]) {}
+    /// See [`Engine::prefer_dns`].
+    fn prefer_dns(&self, _provider: DnsProvider, _latency_ms: u64) -> bool {
+        false
+    }
     fn refresh_dns_targets(&self, _targets: &[String]) {}
     /// Counters of the DNS interceptor, if it is running.
     fn dns_stats(&self) -> Option<DnsStats> {
@@ -441,6 +537,15 @@ impl EngineApi for Engine {
     }
     fn poll_dns(&self) {
         Engine::poll_dns(self)
+    }
+    fn rewrote(&self, local_port: u16, to: SocketAddr, since: Instant) -> Option<StrategyId> {
+        Engine::rewrote(self, local_port, to, since)
+    }
+    fn learn_targets(&self, addresses: &[std::net::IpAddr]) {
+        Engine::learn_targets(self, addresses)
+    }
+    fn prefer_dns(&self, provider: DnsProvider, latency_ms: u64) -> bool {
+        Engine::prefer_dns(self, provider, latency_ms)
     }
     fn refresh_dns_targets(&self, targets: &[String]) {
         Engine::refresh_dns_targets(self, targets)
@@ -584,15 +689,22 @@ impl Clock for SystemClock {
 
 /// Source of the network id.
 pub trait NetIdSource: Send + Sync {
-    fn current(&self, trusted_asn: Option<u32>) -> NetId;
+    fn current(&self, https_asn: Option<u32>) -> NetId;
+    /// See [`netid::way`].
+    fn way(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The real network id (gateway MAC, else ASN).
 pub struct SystemNetId;
 
 impl NetIdSource for SystemNetId {
-    fn current(&self, trusted_asn: Option<u32>) -> NetId {
-        netid::current_id(trusted_asn)
+    fn current(&self, https_asn: Option<u32>) -> NetId {
+        netid::current_id(https_asn)
+    }
+    fn way(&self) -> Option<u64> {
+        netid::way()
     }
 }
 
@@ -617,6 +729,8 @@ pub struct Deps {
     pub clock: Arc<dyn Clock>,
     pub netid: Arc<dyn NetIdSource>,
     pub isp: Arc<dyn IspLookup>,
+    /// Compares the Secure DNS providers.
+    pub lab: Arc<dyn Lab>,
     pub cache: Cache,
     /// Per-probe timeout; the supervisor never uses more than [`PROBE_TIMEOUT`].
     pub probe_timeout: Duration,
@@ -633,6 +747,7 @@ impl Deps {
             clock: Arc::new(SystemClock::new()),
             netid: Arc::new(SystemNetId),
             isp: Arc::new(SystemIsp),
+            lab: Arc::new(dns_rounds::SystemLab::default()),
             cache,
             probe_timeout,
             settle: select::SETTLE,
@@ -647,7 +762,7 @@ impl Deps {
 /// Run `f` on a helper thread and wait for it, but give up (returning `None`) as soon as `cancel`
 /// is raised or `max_wait` passes. The helper is not killed: it finishes by itself and its result
 /// is dropped. That is what makes `stop` prompt while a probe or a lookup is in flight.
-fn run_cancellable<T: Send + 'static>(
+pub(crate) fn run_cancellable<T: Send + 'static>(
     cancel: &AtomicBool,
     max_wait: Duration,
     f: impl FnOnce() -> T + Send + 'static,
@@ -715,6 +830,32 @@ impl Prober for CancelProber<'_> {
     }
 }
 
+/// The same for the comparison of Secure DNS providers.
+struct CancelLab<'a> {
+    inner: &'a Arc<dyn Lab>,
+    shared: &'a Shared,
+}
+
+impl Lab for CancelLab<'_> {
+    fn lookup(&self, provider: DnsProvider, host: &str) -> Option<Vec<std::net::IpAddr>> {
+        let (inner, host) = (Arc::clone(self.inner), host.to_owned());
+        run_cancellable(&self.shared.cancel, PROBE_TIMEOUT + PROBE_GRACE, move || inner.lookup(provider, &host)).flatten()
+    }
+
+    fn open(&self, host: &str, addresses: &[std::net::IpAddr], timeout: Duration) -> dns_rounds::Shot {
+        // The first part of a browser-sized hello has no name in it, and the engine goes by the
+        // address. It knows those of the provider in use; the others must not be worse off.
+        if let Some(engine) = lock(&self.shared.engine).as_deref() {
+            engine.learn_targets(addresses);
+        }
+        let (inner, name, to) = (Arc::clone(self.inner), host.to_owned(), addresses.to_vec());
+        // Two addresses to try, and two connections to the one that answers.
+        run_cancellable(&self.shared.cancel, 4 * timeout + PROBE_GRACE, move || inner.open(&name, &to, timeout)).unwrap_or(
+            dns_rounds::Shot { result: ProbeResult::Timeout, connect_ms: 0, flows: Vec::new() },
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shared state and the core
 // ---------------------------------------------------------------------------------------------
@@ -734,6 +875,8 @@ struct Shared {
     /// The engine. The worker locks it only for one short call at a time, never across a check,
     /// so `stop` can always take it out.
     engine: EngineSlot,
+    /// When the running engine was started.
+    engine_since: Mutex<Option<Instant>>,
     /// Targets that the worker has not applied yet.
     new_targets: Mutex<Option<Vec<String>>>,
 }
@@ -745,6 +888,7 @@ impl Shared {
             wake: Wake::default(),
             cancel: AtomicBool::new(false),
             engine: Mutex::new(None),
+            engine_since: Mutex::new(None),
             new_targets: Mutex::new(None),
         }
     }
@@ -786,6 +930,50 @@ impl EngineControl for Ctl<'_> {
     }
 }
 
+/// A comparison of Secure DNS providers (see [`dns_rounds`]). It stands for one situation; when
+/// that changes, what was measured is worth nothing.
+struct DnsTrial {
+    of: DnsSituation,
+    /// Monotonic time of the first round.
+    since: Duration,
+    rounds: Vec<Round>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DnsSituation {
+    netid: String,
+    /// The provider in use.
+    provider: DnsProvider,
+    /// `None` while packets pass unchanged.
+    strategy: Option<StrategyId>,
+    /// The hosts of each site, and the card it is.
+    sites: Vec<(Option<crate::sites::SiteId>, Vec<String>)>,
+}
+
+impl DnsSituation {
+    /// A number for the sites and the method, for the cache.
+    fn key(&self) -> u64 {
+        use sha2::{Digest, Sha256};
+        let sites: Vec<String> = self.sites.iter().map(|(_, hosts)| hosts.join(" ")).collect();
+        let hash = Sha256::digest(format!("{:?}\n{}", self.strategy, sites.join("\n")).as_bytes());
+        // A TOML number has 63 bits; zero means "none".
+        (hash.iter().take(8).fold(0u64, |n, b| n << 8 | u64::from(*b)) >> 1).max(1)
+    }
+}
+
+/// The Internet is away.
+struct Loss {
+    /// How long already, without sleep.
+    waited: Duration,
+    limit: Duration,
+    /// Monotonic time of the last look.
+    looked: Duration,
+    /// Looks in a row at which only IP connections worked.
+    nameless: u32,
+    /// How often it came back without a check that passed after it.
+    returns: u32,
+}
+
 /// The decision logic; see the module docs.
 struct Core {
     shared: Arc<Shared>,
@@ -794,6 +982,11 @@ struct Core {
     clock: Arc<dyn Clock>,
     netid_src: Arc<dyn NetIdSource>,
     isp_src: Arc<dyn IspLookup>,
+    lab: Arc<dyn Lab>,
+    /// The comparison of Secure DNS providers that is under way.
+    dns_trial: Option<DnsTrial>,
+    /// No new comparison before this monotonic time.
+    dns_trial_after: Duration,
     cache: Cache,
     timeout: Duration,
     settle: Duration,
@@ -809,6 +1002,22 @@ struct Core {
     netid_kind: NetIdKind,
     /// A fallback id (asn/unknown) seen instead of a MAC-based one, and for how many ticks.
     net_pending: Option<(String, u32)>,
+    /// The way out of this network, and another one that was seen once. It tells networks apart
+    /// that have the same fallback id.
+    way: Option<u64>,
+    way_pending: Option<u64>,
+    loss: Option<Loss>,
+    /// How often in a row the engine was found to be in the way of the Internet.
+    blamed: usize,
+    /// How long `Failed` lasts before the next attempt.
+    failed_for: Duration,
+    /// The PC has just started or woken up, and no check has passed since.
+    fresh_start: bool,
+    /// The PC slept while there was work.
+    slept: bool,
+    names_dead: bool,
+    /// Secure DNS was ready (or is off) when the sites were judged.
+    judged_with_dns: bool,
     last_dns_ready: Option<&'static str>,
     dns_needs_baseline: bool,
     /// Index into [`BACKOFF`] for the next selection that ends in `NoneWorks`.
@@ -823,12 +1032,16 @@ struct Core {
     /// Clock readings just before the last wait, to measure how long the wait really took.
     wait_mono: Duration,
     wait_wall: Duration,
+    /// The same just after it.
+    woke_mono: Duration,
+    woke_wall: Duration,
     /// The one restart after an engine death has been used (comes back after [`HEALTHY_RESET`]).
     restart_used: bool,
     /// Monotonic time the current engine was started.
     engine_started: Duration,
     /// Monotonic time of the last `Failed`.
     failed_at: Duration,
+    dns_watch: DnsWatch,
     /// Symptoms of the last [`SYMPTOM_WINDOW`].
     window: SymptomWindow,
     /// How many times a confirming check after symptoms returned `Works` (cooldown step).
@@ -855,7 +1068,7 @@ fn unknown_isp() -> IspInfo {
         asn: 0,
         org: String::new(),
         known: None,
-        trusted: false,
+        https_asn: false,
     }
 }
 
@@ -884,6 +1097,9 @@ impl Core {
             clock: deps.clock,
             netid_src: deps.netid,
             isp_src: deps.isp,
+            lab: deps.lab,
+            dns_trial: None,
+            dns_trial_after: Duration::ZERO,
             cache: deps.cache,
             timeout: deps.probe_timeout.min(PROBE_TIMEOUT),
             settle: deps.settle,
@@ -895,6 +1111,15 @@ impl Core {
             netid: String::new(),
             netid_kind: NetIdKind::Unknown,
             net_pending: None,
+            way: None,
+            way_pending: None,
+            loss: None,
+            blamed: 0,
+            failed_for: FAILED_RETRY,
+            fresh_start: true,
+            slept: false,
+            names_dead: false,
+            judged_with_dns: false,
             last_dns_ready: None,
             dns_needs_baseline: false,
             backoff_step: 0,
@@ -904,9 +1129,12 @@ impl Core {
             prev_stats: StatsSnapshot::default(),
             wait_mono: now,
             wait_wall: wall,
+            woke_mono: now,
+            woke_wall: wall,
             restart_used: false,
             engine_started: now,
             failed_at: now,
+            dns_watch: DnsWatch::default(),
             window: SymptomWindow::default(),
             cooldown_step: 0,
             cooldown_until: None,
@@ -931,7 +1159,7 @@ impl Core {
 
     fn status_strategy(&self) -> Option<StrategyId> {
         match (&self.state, self.cfg.strategy) {
-            (State::Starting | State::Reconnecting | State::Offline | State::Failed(_), _) => None,
+            (State::Starting | State::Reconnecting | State::Waiting | State::Offline | State::Failed(_), _) => None,
             (_, StrategyChoice::Manual(s)) => Some(s),
             (State::Active, _) if !self.opts.paused => Some(self.opts.strategy),
             _ => None,
@@ -951,6 +1179,7 @@ impl Core {
             st.state = self.state.clone();
             st.strategy = strategy;
             st.sites.clone_from(&self.sites);
+            st.names_dead = self.names_dead;
             st.isp = label;
             changed
         };
@@ -971,6 +1200,7 @@ impl Core {
         tracing::error!("supervisor failed: {msg}");
         self.shared.drop_engine();
         self.failed_at = self.clock.mono();
+        self.failed_for = FAILED_RETRY;
         self.set_state(State::Failed(msg));
     }
 
@@ -1003,7 +1233,7 @@ impl Core {
     /// becomes `Failed`.
     fn start_engine(&mut self) -> bool {
         if self.stopping() { return false; }
-        let net = self.netid_src.current(self.isp.trusted_asn());
+        let net = self.netid_src.current(self.isp.https_asn());
         self.opts.dns_preferred = if self.cfg.dns == DnsChoice::Auto { self.cache.dns_provider(&net.id) } else { None };
         match self.factory.start_cancellable(&self.opts, &self.shared.cancel) {
             Ok(engine) => {
@@ -1017,6 +1247,9 @@ impl Core {
                 }
                 *slot = Some(engine);
                 drop(slot);
+                *lock(&self.shared.engine_since) = Some(Instant::now());
+                self.dns_watch = DnsWatch::default();
+                lock(&self.shared.status).dns_quiet = false;
                 self.engine_started = self.clock.mono();
                 self.prev_stats = self.engine_stats();
                 self.last_dns_ready = self.ready_dns_provider();
@@ -1054,6 +1287,15 @@ impl Core {
         control_ok(&p, &self.cfg, self.timeout)
     }
 
+    /// Does the network reach the Internet at all, whatever DNS and certificates do?
+    fn transport_probe(&self) -> bool {
+        CancelProber { inner: &self.prober, cancel: &self.shared.cancel }.internet_transport_ok(self.timeout)
+    }
+
+    fn wall_secs(&self) -> u64 {
+        self.clock.wall().as_secs()
+    }
+
     fn ready_dns_provider(&self) -> Option<&'static str> {
         if self.cfg.dns == DnsChoice::Off { return None; }
         let slot = lock(&self.shared.engine);
@@ -1068,7 +1310,7 @@ impl Core {
         if self.cfg.dns == DnsChoice::Auto {
             if let Some(provider) = ready.and_then(DnsProvider::from_name) {
                 self.dns_needs_baseline |= self.cache.dns_provider(&self.netid).is_some_and(|old| old != provider);
-                if self.cache.remember_dns(&self.netid, provider, crate::auto::cache::now_secs()) {
+                if self.cache.remember_dns(&self.netid, provider, self.clock.wall().as_secs()) {
                     if let Err(e) = self.cache.save() {
                         tracing::warn!("cannot save DNS provider preference: {e:#}");
                     }
@@ -1076,6 +1318,191 @@ impl Core {
             }
         }
         changed
+    }
+
+    fn watch_dns(&mut self, mono: Duration, packets: u64) {
+        let lookups = lock(&self.shared.engine).as_deref().and_then(|e| e.dns_stats()).map_or(0, |d| d.seen);
+        let ready = self.ready_dns_provider().is_some();
+        let quiet = self.dns_watch.look(mono, ready, packets, lookups);
+        let before = std::mem::replace(&mut lock(&self.shared.status).dns_quiet, quiet);
+        if quiet && !before {
+            tracing::info!("Secure DNS is ready, but no lookup has reached it");
+        }
+    }
+
+    /// What a comparison of the providers would be about now. `None` when there is nothing to
+    /// compare: only Auto may change the provider, only on a network that can be recognised, and
+    /// only while the sites open.
+    fn dns_situation(&self) -> Option<DnsSituation> {
+        let settled = match self.state {
+            State::Active => !self.opts.paused,
+            State::NotBlocked => self.opts.paused,
+            _ => false,
+        };
+        if self.cfg.dns != DnsChoice::Auto || self.netid_kind != NetIdKind::Mac || !settled {
+            return None;
+        }
+        let provider = self.ready_dns_provider().and_then(DnsProvider::from_name)?;
+        let mut left = dns_rounds::MAX_HOSTS;
+        let mut sites = Vec::new();
+        for site in &self.sites {
+            let local = |h: &String| crate::dns::intercept::local_name(h);
+            if site.hosts.is_empty() || site.hosts.len() > left || site.hosts.iter().any(local) {
+                continue;
+            }
+            left -= site.hosts.len();
+            sites.push((site.id.clone(), site.hosts.clone()));
+        }
+        (!sites.is_empty()).then(|| DnsSituation {
+            netid: self.netid.clone(),
+            provider,
+            strategy: (!self.opts.paused).then_some(self.opts.strategy),
+            sites,
+        })
+    }
+
+    /// At the end of a quiet tick: one round of the comparison, when one is due or under way.
+    fn compare_dns(&mut self) {
+        let mono = self.clock.mono();
+        let now = self.dns_situation();
+        let stale = |t: &DnsTrial| Some(&t.of) != now.as_ref() || mono.saturating_sub(t.since) > DNS_COMPARE_LIMIT;
+        if self.dns_trial.as_ref().is_some_and(stale) {
+            tracing::info!("the comparison of Secure DNS providers was dropped: something changed");
+            self.dns_trial = None;
+            self.dns_trial_after = mono + DNS_COMPARE_GAP;
+        }
+        let Some(of) = now else {
+            return;
+        };
+        // Signs of trouble: a later tick goes on. One or two are normal on many lines.
+        if self.window.total(mono) >= SYMPTOM_THRESHOLD {
+            return;
+        }
+        if self.dns_trial.is_none() {
+            let age = |at: u64| age_secs(self.wall_secs(), at);
+            let due = self.cache.dns_comparison(&of.netid).is_none_or(|(at, with)| {
+                age(at) >= DNS_COMPARE_SECS || with != of.key() && age(at) >= DNS_COMPARE_GAP.as_secs()
+            });
+            if !due || mono < self.dns_trial_after {
+                return;
+            }
+            self.dns_trial = Some(DnsTrial { of: of.clone(), since: mono, rounds: Vec::new() });
+        }
+        // Without an ordinary site the line is not steady enough to compare anything.
+        if !self.control_probe() {
+            self.dns_trial = None;
+            self.dns_trial_after = mono + DNS_COMPARE_GAP;
+            return;
+        }
+        let hosts: Vec<Vec<String>> = of.sites.iter().map(|(_, hosts)| hosts.clone()).collect();
+        let started = Instant::now();
+        let round = {
+            let shared = &self.shared;
+            let treated = |port: u16, to: SocketAddr| {
+                // The record is written right after the packets went out.
+                (0..5).any(|i| {
+                    if i > 0 {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let slot = lock(&shared.engine);
+                    slot.as_deref().and_then(|e| e.rewrote(port, to, started)) == of.strategy
+                })
+            };
+            let lab = CancelLab { inner: &self.lab, shared };
+            let proof: Option<&(dyn Fn(u16, SocketAddr) -> bool + Sync)> = of.strategy.map(|_| &treated as _);
+            dns_rounds::round(&lab, &hosts, self.timeout, proof, &|| shared.stopping())
+        };
+        if self.stopping() {
+            return;
+        }
+        // Our own failed connections are no sign of trouble.
+        self.prev_stats = self.engine_stats();
+        crate::cli::log_refused_certificates();
+        let Some(trial) = &mut self.dns_trial else {
+            return;
+        };
+        trial.rounds.push(round);
+        if trial.rounds.len() >= dns_rounds::ROUNDS {
+            self.finish_dns_comparison();
+        }
+    }
+
+    fn finish_dns_comparison(&mut self) {
+        let Some(DnsTrial { of, rounds, .. }) = self.dns_trial.take() else {
+            return;
+        };
+        let mono = self.clock.mono();
+        self.dns_trial_after = mono + DNS_COMPARE_GAP;
+        // The last round took time; its result must not reach another network.
+        if self.netid_src.current(self.isp.https_asn()).id != of.netid || self.dns_situation().as_ref() != Some(&of) {
+            tracing::info!("the comparison of Secure DNS providers was dropped: something changed");
+            return;
+        }
+        tracing::info!("Secure DNS providers compared: {}", dns_rounds::summary(&rounds));
+        let provider = match dns_rounds::decide(of.provider, &rounds) {
+            Decision::Unclear => {
+                tracing::info!("the comparison is not clear; Secure DNS stays with {}", of.provider.name());
+                self.dns_trial_after = mono + DNS_UNCLEAR_GAP;
+                return;
+            }
+            Decision::Keep => {
+                tracing::info!("Secure DNS stays with {}", of.provider.name());
+                of.provider
+            }
+            Decision::Switch(to, why) => {
+                let row = dns_rounds::PROVIDERS.iter().position(|p| *p == to).unwrap_or(0);
+                let ms = crate::health::median(rounds.iter().filter_map(|r| r[row].doh_ms).collect());
+                let switched = lock(&self.shared.engine)
+                    .as_deref()
+                    .is_some_and(|e| e.prefer_dns(to, u64::from(ms.unwrap_or(0))));
+                if !switched {
+                    return;
+                }
+                tracing::info!(
+                    "Secure DNS changes from {} to {}: {}",
+                    of.provider.name(),
+                    to.name(),
+                    match why {
+                        Why::Access => "it opens more sites",
+                        Why::Speed => "its addresses connect faster",
+                    }
+                );
+                // Our own change, and measured with the method in use: no new search.
+                self.last_dns_ready = Some(to.name());
+                if let Some(engine) = lock(&self.shared.engine).as_deref() {
+                    engine.refresh_dns_targets(&self.opts.targets);
+                }
+                self.take_opened(&of, &rounds, row);
+                to
+            }
+        };
+        self.cache.compared_dns(&of.netid, provider, of.key(), self.clock.wall().as_secs());
+        if let Err(e) = self.cache.save() {
+            tracing::warn!("cannot save DNS provider preference: {e:#}");
+        }
+    }
+
+    /// Sites that the new provider opens in most rounds, and that were closed before, count as open.
+    fn take_opened(&mut self, of: &DnsSituation, rounds: &[Round], row: usize) {
+        let opened = !self.opts.paused;
+        for (i, (id, _)) in of.sites.iter().enumerate() {
+            let open = rounds.iter().filter(|r| matches!(r[row].sites[i], Seen::Open { .. })).count();
+            if open * 2 <= rounds.len() {
+                continue;
+            }
+            if let Some(site) = self.sites.iter_mut().find(|s| s.id == *id) {
+                if site.open_hosts.len() < site.hosts.len() {
+                    site.open_hosts.clone_from(&site.hosts);
+                    site.unjudged_hosts.clear();
+                    site.update_state(opened);
+                }
+            }
+        }
+        if opened && self.cache.update_sites(&of.netid, self.opts.strategy, &self.sites) {
+            // Everything opens: there is nothing left to look for tomorrow.
+            self.next_partial_retry = None;
+        }
+        self.publish();
     }
 
     /// (Re-)detect the ISP and recompute the network id from it; the new id becomes the
@@ -1098,10 +1525,12 @@ impl Core {
                 self.isp_failed = true;
             }
         }
-        let id = self.netid_src.current(self.isp.trusted_asn());
+        let id = self.netid_src.current(self.isp.https_asn());
         self.netid = id.id;
         self.netid_kind = id.kind;
         self.net_pending = None;
+        self.way = self.netid_src.way();
+        self.way_pending = None;
         self.observe_dns();
         self.publish();
     }
@@ -1122,6 +1551,7 @@ impl Core {
     /// Bookkeeping after any check or selection: the next look starts from here. Counters moved
     /// by our own probing must not count as symptoms.
     fn after_work(&mut self) {
+        crate::cli::log_refused_certificates();
         self.last_check = self.clock.mono();
         self.last_connectivity_check = self.last_check;
         self.prev_stats = self.engine_stats();
@@ -1145,6 +1575,7 @@ impl Core {
         if self.stopping() {
             return;
         }
+        self.names_dead = false;
         let dns_changed = std::mem::take(&mut self.dns_needs_baseline);
         let fresh = fresh || dns_changed;
         if self.state != State::Reconnecting { self.set_state(State::Searching); }
@@ -1171,6 +1602,7 @@ impl Core {
             shared: &self.shared,
             opts: &mut self.opts,
         };
+        let same_network = || self.netid_src.current(self.isp.https_asn()).id == self.netid;
         let ask = Ask {
             cfg: &self.cfg,
             isp: &self.isp,
@@ -1179,6 +1611,9 @@ impl Core {
             cancel: &self.shared.cancel,
             settle: self.settle,
             fresh,
+            only: None,
+            now: self.clock.wall().as_secs(),
+            same_network: &same_network,
         };
         f(&mut ctl, &prober, &ask, &mut self.cache)
     }
@@ -1191,6 +1626,8 @@ impl Core {
         ) {
             self.sites.clone_from(&found.sites);
             self.unjudged_asked = self.clock.mono();
+            self.judged_with_dns = self.cfg.dns == DnsChoice::Off || self.ready_dns_provider().is_some();
+            self.settled();
         }
     }
 
@@ -1211,7 +1648,7 @@ impl Core {
                     })
                     .then(|| {
                         let age = self.cache.get(&self.netid).map_or(0, |e| {
-                            crate::auto::cache::now_secs().saturating_sub(e.searched_at)
+                            age_secs(self.wall_secs(), e.searched_at)
                         });
                         self.clock.mono()
                             + Duration::from_secs(select::TRY_AGAIN_SECS.saturating_sub(age))
@@ -1237,31 +1674,168 @@ impl Core {
         }
     }
 
-    /// Confirm loss with all interception removed. A working ordinary control or independent
-    /// IP transport means the Internet is still reachable, even if the configured DNS is down.
+    /// The Internet looks gone. Remove all interception and wait for it; the looks that follow,
+    /// one per tick, tell whether it is (see [`Core::look_for_network`]).
     fn go_offline(&mut self) {
         self.opts.paused = true;
         self.next_partial_retry = None;
-        self.set_state(State::Reconnecting);
-        self.shared.drop_engine();
-        let mut reachable = false;
-        for _ in 0..2 {
-            if self.stopping() { return; }
-            if self.control_probe() { reachable = true; break; }
-        }
-        if !reachable && !self.stopping() {
-            let p = CancelProber { inner: &self.prober, cancel: &self.shared.cancel };
-            reachable = p.internet_transport_ok(self.timeout);
-        }
-        if self.stopping() { return; }
-        if !reachable {
-            self.set_state(State::Offline);
-            tracing::info!("Internet connection lost; engine and DNS stopped");
+        self.names_dead = false;
+        let too_often = if self.blamed > 0 { 1 } else { ENGINE_BLAMED };
+        if self.loss.as_ref().is_some_and(|l| l.returns >= too_often) {
+            // Starting it again and again would not end. Leave the Internet alone for a while.
+            self.loss = None;
+            let pause = backoff_delay(self.blamed);
+            self.blamed += 1;
+            self.fail(ENGINE_IN_THE_WAY.to_owned());
+            self.failed_for = pause;
             return;
         }
+        let looked = self.clock.mono();
+        let limit = if self.fresh_start { WAKE_LIMIT } else { LOSS_LIMIT };
+        // A wait that is still on goes on: the Internet did not really come back.
+        self.loss.get_or_insert(Loss { waited: Duration::ZERO, limit, looked, nameless: 0, returns: 0 }).looked = looked;
+        self.set_state(State::Waiting);
+        self.shared.drop_engine();
+    }
+
+    /// A check has passed: whatever was wrong with the network is over.
+    fn settled(&mut self) {
+        self.loss = None;
+        self.blamed = 0;
+        self.fresh_start = false;
+    }
+
+    /// One look while there is no Internet, with all interception removed.
+    fn look_for_network(&mut self, woke: bool, recheck: bool) {
+        let mono = self.clock.mono();
+        let Some(loss) = &mut self.loss else {
+            return self.go_offline();
+        };
+        loss.waited += mono.saturating_sub(loss.looked).min(LOOK_CAP);
+        loss.looked = mono;
+        if woke {
+            loss.limit = WAKE_LIMIT;
+        }
+        if woke || recheck {
+            loss.waited = Duration::ZERO;
+        }
+        let expired = loss.waited >= loss.limit;
+        if self.control_probe() {
+            if let Some(loss) = &mut self.loss {
+                loss.returns += 1;
+            }
+            return self.back_online();
+        }
+        let transport = self.transport_probe();
+        if self.stopping() {
+            return;
+        }
+        let Some(loss) = &mut self.loss else {
+            return;
+        };
+        if transport {
+            loss.nameless += 1;
+            if loss.nameless >= NAMELESS_LOOKS {
+                self.without_names();
+            } else if loss.nameless == 2 && self.cfg.dns != DnsChoice::Off {
+                // Perhaps only the system's DNS is dead, and Secure DNS is what is missing.
+                self.back_online();
+            }
+            return;
+        }
+        loss.nameless = 0;
+        if expired {
+            self.loss = None;
+            self.set_state(State::Offline);
+            tracing::info!("the Internet stayed away; the user has to connect again");
+        }
+    }
+
+    /// An ordinary site answers again. The connection goes on where it was: on the same network
+    /// the search begins with the method that worked, and nothing is granted a new budget.
+    fn back_online(&mut self) {
+        tracing::info!("the Internet is back");
+        self.set_state(State::Reconnecting);
+        let now = self.netid_src.current(self.isp.https_asn());
+        if self.netid_kind == NetIdKind::Mac && now.kind == NetIdKind::Mac && now.id != self.netid {
+            return self.network_changed();
+        }
+        self.opts.paused = self.auto();
+        let mut known = !self.isp_failed && self.netid_kind == NetIdKind::Mac;
+        if !known {
+            known = self.detect_before_dns_if_needed();
+        }
+        if !self.start_engine() {
+            return;
+        }
+        if known { self.observe_dns(); } else { self.detect_isp(); }
+        self.first_run();
+    }
+
+    /// The Internet answers, but no ordinary site opens, whatever the engine does.
+    fn without_names(&mut self) {
+        tracing::warn!("IP connections work, but no ordinary site opens; is the clock right, does DNS work?");
+        self.loss = None;
         self.opts.paused = self.auto();
         if self.start_engine() {
+            self.names_dead = true;
+            self.after_work();
             self.apply_outcome(SelectOutcome::NoneWorks);
+        }
+    }
+
+    /// The look at the control hosts every [`CONNECTIVITY_CHECK`], on an idle PC too.
+    fn check_connectivity(&mut self) {
+        self.last_connectivity_check = self.clock.mono();
+        let names = self.control_probe();
+        if self.names_dead {
+            if names {
+                tracing::info!("ordinary sites open again");
+                self.backoff_step = 0;
+                self.next_retry = None;
+                self.retry(false);
+            } else if !self.transport_probe() && !self.stopping() {
+                self.go_offline();
+            }
+            return;
+        }
+        // One lost packet is no reason to touch anything.
+        if names || self.control_probe() || self.stopping() {
+            return;
+        }
+        if !self.opts.paused {
+            self.set_paused(true);
+            std::thread::sleep(self.settle);
+            let answer = self.control_probe();
+            self.set_paused(false);
+            if answer {
+                // The line is fine, the method breaks ordinary sites. The user who chose it by hand
+                // has been told.
+                if self.auto() || self.state != State::NoneWorks {
+                    self.check_again();
+                }
+                return;
+            }
+        }
+        if !self.transport_probe() {
+            if !self.stopping() {
+                self.go_offline();
+            }
+        } else if self.auto() && self.state == State::NoneWorks {
+            // Searching would not help, and the pause between searches holds.
+            self.names_dead = true;
+            self.publish();
+        } else {
+            self.check_again();
+        }
+    }
+
+    /// Check what is in use, without a trigger of its own; search only if it fails.
+    fn check_again(&mut self) {
+        if self.auto() {
+            self.confirm(None);
+        } else {
+            self.manual_check(Some(Trigger::Periodic));
         }
     }
 
@@ -1316,6 +1890,9 @@ impl Core {
             cancel: &self.shared.cancel,
             settle: self.settle,
             fresh: false,
+            only: None,
+            now: 0,
+            same_network: &|| true,
         };
         select::check_active(&mut ctl, &prober, &ask, hosts)
     }
@@ -1329,6 +1906,8 @@ impl Core {
         match verdict {
             ProbeVerdict::Works => {
                 tracing::info!("confirming check passed; nothing to do");
+                self.settled();
+                self.dns_needs_baseline = false;
                 if why == Some(Trigger::Symptoms) {
                     self.start_cooldown();
                 }
@@ -1464,7 +2043,10 @@ impl Core {
         if self.stopping() {
             return;
         }
-        if !works {
+        if works {
+            self.settled();
+        } else {
+            self.names_dead = false;
             let strategy = self.opts.strategy;
             let found = self.with_select(false, |ctl, prober, ask, _| {
                 select::judge(ctl, prober, ask, strategy)
@@ -1487,7 +2069,24 @@ impl Core {
         self.after_work();
     }
 
+    fn network_changed(&mut self) {
+        tracing::info!("trigger: {}", Trigger::NetworkChanged);
+        self.backoff_step = 0;
+        self.next_retry = None;
+        self.reset_cooldown();
+        self.window.clear();
+        self.names_dead = false;
+        self.on_network_changed();
+    }
+
     fn on_network_changed(&mut self) {
+        // A line that is down looks like another network; wait for it before asking around.
+        if self.loss.is_none() && !self.control_probe() && !self.transport_probe() {
+            if !self.stopping() {
+                self.go_offline();
+            }
+            return;
+        }
         self.asked_again.clear();
         self.set_state(State::Reconnecting);
         let mut detected = false;
@@ -1557,6 +2156,9 @@ impl Core {
         self.opts.paused = self.auto();
         self.backoff_step = 0;
         self.next_retry = None;
+        self.names_dead = false;
+        self.loss = None;
+        self.fresh_start = true;
         self.reset_cooldown();
         self.window.clear();
         self.net_pending = None;
@@ -1571,17 +2173,28 @@ impl Core {
 
     /// Remember the clocks just before waiting.
     fn begin_wait(&mut self) {
-        self.wait_mono = self.clock.mono();
-        self.wait_wall = self.clock.wall();
+        let (mono, wall) = (self.clock.mono(), self.clock.wall());
+        // Sleep in the middle of the work since the last wait.
+        let worked = wall.saturating_sub(self.woke_wall);
+        self.slept |= worked > LONGEST_WORK || worked > mono.saturating_sub(self.woke_mono) + CLOCK_JUMP_MARGIN;
+        (self.wait_mono, self.wait_wall) = (mono, wall);
     }
 
     /// Does the network id (just read) count as a change? A drop from a MAC-based id to a
     /// fallback (`asn:`/`unknown`) must last [`NET_FALLBACK_TICKS`] ticks, because the gateway
     /// MAC can be missing from the neighbour cache for a moment; anything else counts at once.
     fn net_changed(&mut self, now: &NetId) -> bool {
+        let way = self.netid_src.way();
         if now.id == self.netid {
             self.net_pending = None;
-            return false;
+            let other = way.filter(|w| self.way.is_some_and(|old| old != *w));
+            if now.kind == NetIdKind::Mac || other.is_none() {
+                self.way = way.or(self.way);
+                self.way_pending = None;
+                return false;
+            }
+            // Two looks, because a VPN that is coming up changes the way back and forth.
+            return std::mem::replace(&mut self.way_pending, other) == other;
         }
         if self.netid_kind == NetIdKind::Mac && now.kind != NetIdKind::Mac {
             let seen = match &self.net_pending {
@@ -1602,11 +2215,20 @@ impl Core {
         }
         let mono = self.clock.mono();
         let wall_gap = self.clock.wall().checked_sub(self.wait_wall);
-        let clock_jump = clock_jumped(mono.saturating_sub(self.wait_mono), wall_gap);
+        let clock_jump = clock_jumped(mono.saturating_sub(self.wait_mono), wall_gap) | std::mem::take(&mut self.slept);
+        (self.woke_mono, self.woke_wall) = (mono, self.clock.wall());
         let recheck = self.shared.wake.take_recheck();
 
         if matches!(self.state, State::Failed(_)) {
-            if recheck || mono.saturating_sub(self.failed_at) >= FAILED_RETRY {
+            // What was in the way of the engine may not be there after sleep or on another network.
+            let elsewhere = self.blamed > 0 && {
+                let now = self.netid_src.current(self.isp.https_asn());
+                clock_jump || now.kind == NetIdKind::Mac && now.id != self.netid
+            };
+            if elsewhere || recheck {
+                self.blamed = 0;
+            }
+            if elsewhere || recheck || mono.saturating_sub(self.failed_at) >= self.failed_for {
                 self.recover();
             }
             return;
@@ -1615,15 +2237,24 @@ impl Core {
             if recheck { self.recover(); }
             return;
         }
+        if self.state == State::Waiting {
+            self.look_for_network(clock_jump, recheck);
+            return;
+        }
+        if clock_jump {
+            self.fresh_start = true;
+            // The network may need a while; nothing can be judged before that.
+            if !self.control_probe() && !self.control_probe() {
+                if !self.stopping() {
+                    self.go_offline();
+                }
+                return;
+            }
+        }
 
-        let id_now = self.netid_src.current(self.isp.trusted_asn());
+        let id_now = self.netid_src.current(self.isp.https_asn());
         if self.net_changed(&id_now) {
-            tracing::info!("trigger: {}", Trigger::NetworkChanged);
-            self.backoff_step = 0;
-            self.next_retry = None;
-            self.reset_cooldown();
-            self.window.clear();
-            self.on_network_changed();
+            self.network_changed();
             return;
         }
 
@@ -1638,6 +2269,7 @@ impl Core {
         }
 
         let now_stats = self.engine_stats();
+        self.watch_dns(mono, now_stats.seen);
         let prev_stats = std::mem::replace(&mut self.prev_stats, now_stats);
         let grown = symptoms(&prev_stats, &now_stats);
         if grown > 0 {
@@ -1659,9 +2291,17 @@ impl Core {
             if let Some(engine) = lock(&self.shared.engine).as_deref() {
                 engine.refresh_dns_targets(&self.opts.targets);
             }
-            tracing::info!("DNS provider ready after a change; measuring again");
-            self.retry(true);
-            return;
+            if self.names_dead {
+                // The next look at the control hosts tells.
+            } else if self.judged_with_dns && self.state != State::NoneWorks {
+                tracing::info!("Secure DNS is ready after a change; checking");
+                self.check_again();
+                return;
+            } else {
+                tracing::info!("Secure DNS was not there when the sites were judged; measuring again");
+                self.retry(true);
+                return;
+            }
         }
 
         if self.auto() && self.next_partial_retry.is_some_and(|due| mono >= due) {
@@ -1670,7 +2310,10 @@ impl Core {
             return;
         }
 
+        let checked_before = self.last_check;
         match self.state {
+            // No check says anything now but the one of the control hosts.
+            _ if self.names_dead => {}
             State::NoneWorks if self.auto() => {
                 if restarted {
                     // A new engine may behave differently: start over on the next tick.
@@ -1719,10 +2362,11 @@ impl Core {
             && matches!(self.state, State::Active | State::NotBlocked | State::NoneWorks)
             && self.clock.mono().saturating_sub(self.last_connectivity_check) >= CONNECTIVITY_CHECK
         {
-            self.last_connectivity_check = self.clock.mono();
-            if !self.control_probe() && !self.stopping() {
-                self.retry(true);
-            }
+            self.check_connectivity();
+        }
+        // Not in a tick that had something to check.
+        if !self.stopping() && self.last_check == checked_before {
+            self.compare_dns();
         }
     }
 
@@ -1730,7 +2374,7 @@ impl Core {
     fn cycle(&mut self) -> bool {
         self.begin_wait();
         let clock = Arc::clone(&self.clock);
-        clock.wait(&self.shared.wake, TICK);
+        clock.wait(&self.shared.wake, if self.state == State::Waiting { LOOK } else { TICK });
         if self.stopping() || self.shared.wake.stop_requested() {
             return false;
         }
@@ -1762,6 +2406,7 @@ impl Core {
                 tracing::error!("stopping the engine panicked too");
             }
             self.failed_at = self.clock.mono();
+            self.failed_for = FAILED_RETRY;
             self.state = State::Failed("internal error (the supervisor panicked)".to_owned());
             self.publish();
         }
@@ -1806,6 +2451,8 @@ impl Supervisor {
             isp: "unknown".to_owned(),
             mode: cfg.mode,
             since: deps.clock.wall().as_secs(),
+            dns_quiet: false,
+            names_dead: false,
         };
         let dns_wanted = cfg.dns != DnsChoice::Off;
         let shared = Arc::new(Shared::new(initial));
@@ -1861,7 +2508,22 @@ impl Supervisor {
         } else {
             DnsActivity::Off
         };
-        RuntimeStatus { packets, dns }
+        let status = lock(&self.shared.status);
+        let dns_quiet = matches!(dns, DnsActivity::Ready { .. }) && status.dns_quiet;
+        RuntimeStatus { packets, dns, dns_quiet, names_dead: status.names_dead }
+    }
+
+    /// What Secure DNS has seen since the engine started.
+    pub fn dns_seen(&self) -> Option<DnsSeen> {
+        let stats = lock(&self.shared.engine).as_deref()?.dns_stats()?;
+        let watched = lock(&self.shared.engine_since).map_or(Duration::ZERO, |t| t.elapsed());
+        Some(DnsSeen {
+            seen: stats.seen,
+            answered: stats.answered,
+            passed: stats.passed,
+            watched,
+            quiet: self.runtime_status().dns_quiet,
+        })
     }
 
     /// The user's "try again": select again now (backoff reset), or restart after a failure.
@@ -1910,6 +2572,10 @@ impl Drop for Supervisor {
         self.shutdown();
     }
 }
+
+#[cfg(test)]
+#[path = "outage.rs"]
+mod outage;
 
 #[cfg(test)]
 mod tests {
@@ -2025,6 +2691,26 @@ mod tests {
     }
 
     #[test]
+    fn dns_without_lookups_is_reported_only_with_other_traffic() {
+        let mut w = DnsWatch::default();
+        let mut at = Duration::ZERO;
+        let mut look = |w: &mut DnsWatch, step: u64, ready, packets, lookups| {
+            at += Duration::from_secs(step);
+            w.look(at, ready, packets, lookups)
+        };
+        // An idle PC, and Secure DNS that is not ready.
+        assert!((0..20).all(|_| !look(&mut w, 15, true, 100, 0)));
+        assert!((0..20).all(|i| !look(&mut w, 15, false, 200 + 50 * i, 0)));
+        // Traffic: after a minute of it. One long gap is not a minute.
+        assert!(!look(&mut w, 15, true, 5000, 0));
+        assert!(!look(&mut w, 3600, true, 6000, 0));
+        assert!(!look(&mut w, 15, true, 7000, 0));
+        assert!(look(&mut w, 15, true, 8000, 0));
+        assert!(look(&mut w, 15, true, 8000, 0), "quiet times do not take it back");
+        assert!(!look(&mut w, 15, true, 9000, 1), "a lookup does");
+    }
+
+    #[test]
     fn cooldown_table() {
         assert_eq!(cooldown_delay(0), MIN);
         assert_eq!(cooldown_delay(1), 2 * MIN);
@@ -2100,6 +2786,7 @@ mod tests {
         probes: usize,
         netid: String,
         panic_netid: bool,
+        way: Option<u64>,
         /// Hosts that never answer (a dead control host, say).
         dead: Vec<String>,
         /// Hosts that cannot be connected to at all.
@@ -2112,6 +2799,19 @@ mod tests {
         isp_fail: bool,
         /// Failed probes of a blocked host leave a reset behind, as a real DPI would.
         rst_on_block: bool,
+        /// Providers whose address for `pastebin.com` takes no connection.
+        bad_address: Vec<DnsProvider>,
+        /// Time to connect to the addresses of each provider.
+        connect_ms: [u32; 3],
+        /// The engine does not treat the connections of the comparison.
+        untreated: bool,
+        /// The network changes during this many-th round from now.
+        leave_after: usize,
+        lookups: Vec<(DnsProvider, String)>,
+        shots: usize,
+        /// Addresses the engine was told of, and connections to others.
+        learned: Vec<std::net::IpAddr>,
+        unlearned: usize,
     }
 
     type World = Arc<Mutex<W>>;
@@ -2138,6 +2838,19 @@ mod tests {
             let w = lock(&self.0);
             if w.paused { None } else { w.strategy }
         }
+        fn rewrote(&self, _port: u16, _to: SocketAddr, _since: Instant) -> Option<StrategyId> {
+            let w = lock(&self.0);
+            if w.paused || w.untreated { None } else { w.strategy }
+        }
+        fn learn_targets(&self, addresses: &[std::net::IpAddr]) {
+            lock(&self.0).learned.extend(addresses);
+        }
+        fn prefer_dns(&self, provider: DnsProvider, latency_ms: u64) -> bool {
+            let mut w = lock(&self.0);
+            w.dns_provider = Some(provider.name());
+            w.dns_readiness = ResolverReadiness::Ready { latency_ms };
+            true
+        }
         fn dns_stats(&self) -> Option<DnsStats> {
             let w = lock(&self.0);
             Some(DnsStats {
@@ -2154,6 +2867,37 @@ mod tests {
             let mut w = lock(&self.0);
             w.engine_drops += 1;
             w.running = false;
+        }
+    }
+
+    /// Provider number n answers with 203.0.114.n.
+    struct MockLab(World);
+
+    impl Lab for MockLab {
+        fn lookup(&self, provider: DnsProvider, host: &str) -> Option<Vec<std::net::IpAddr>> {
+            let mut w = lock(&self.0);
+            if w.leave_after > 0 && w.lookups.iter().filter(|(p, h)| *p == provider && h == host).count() + 1 == w.leave_after {
+                w.netid = NET_B.to_owned();
+            }
+            w.lookups.push((provider, host.to_owned()));
+            let n = dns_rounds::PROVIDERS.iter().position(|p| *p == provider).unwrap();
+            Some(vec![std::net::IpAddr::from([203, 0, 114, n as u8])])
+        }
+
+        fn open(&self, host: &str, addresses: &[std::net::IpAddr], _t: Duration) -> dns_rounds::Shot {
+            let mut w = lock(&self.0);
+            w.shots += 1;
+            w.unlearned += addresses.iter().filter(|ip| !w.learned.contains(ip)).count();
+            let std::net::IpAddr::V4(ip) = addresses[0] else { unreachable!() };
+            let n = usize::from(ip.octets()[3]);
+            // Whatever fails here leaves the signs of a block behind.
+            w.stats.rst_after_hello += 3;
+            let bad = host == "pastebin.com" && w.bad_address.contains(&dns_rounds::PROVIDERS[n]);
+            dns_rounds::Shot {
+                result: if bad { ProbeResult::NoConnect } else { OK },
+                connect_ms: w.connect_ms[n],
+                flows: if bad { Vec::new() } else { vec![(1, SocketAddr::new(addresses[0], 443))] },
+            }
         }
     }
 
@@ -2256,6 +3000,9 @@ mod tests {
             };
             NetId { id, kind }
         }
+        fn way(&self) -> Option<u64> {
+            lock(&self.0).way
+        }
     }
 
     struct MockIsp(World);
@@ -2271,7 +3018,7 @@ mod tests {
                 asn: 13335,
                 org: "Example Net".into(),
                 known: Some(KnownIsp::Other),
-                trusted: true,
+                https_asn: true,
             })
         }
     }
@@ -2323,6 +3070,7 @@ mod tests {
             clock,
             netid: Arc::new(MockNet(Arc::clone(w))),
             isp: Arc::new(MockIsp(Arc::clone(w))),
+            lab: Arc::new(MockLab(Arc::clone(w))),
             cache: Cache::in_memory(),
             probe_timeout: Duration::from_secs(1),
             settle: Duration::ZERO,
@@ -2337,6 +3085,8 @@ mod tests {
             isp: "unknown".into(),
             mode: cfg.mode,
             since: 0,
+            dns_quiet: false,
+            names_dead: false,
         }
     }
 
@@ -2387,6 +3137,19 @@ mod tests {
 
         fn tick(&mut self) {
             self.step(TICK);
+        }
+
+        /// Look every few seconds until the wait for the Internet is over, one way or the other.
+        fn wait_out(&mut self) {
+            assert_eq!(self.state(), State::Waiting);
+            assert!(lock(&self.shared.engine).is_none(), "no handles while waiting");
+            for _ in 0..200 {
+                if self.state() != State::Waiting {
+                    return;
+                }
+                self.step(LOOK);
+            }
+            panic!("still waiting");
         }
 
         fn status(&self) -> Status {
@@ -2553,13 +3316,198 @@ mod tests {
         r.with(|w| w.dns_readiness = ResolverReadiness::Failed);
         r.tick();
         let baselines = r.with(|w| w.baseline_probes);
+        let probes = r.with(|w| w.probes);
         r.with(|w| {
             w.dns_provider = Some("cloudflare");
             w.dns_readiness = ResolverReadiness::Ready { latency_ms: 21 };
         });
         r.tick();
         assert_eq!(r.core.cache.dns_provider(NET_B), Some(DnsProvider::Cloudflare));
-        assert!(r.with(|w| w.baseline_probes) > baselines);
+        assert!(r.with(|w| w.probes) > probes, "the sites are checked with the new provider");
+        assert_eq!(r.with(|w| w.baseline_probes), baselines, "without taking the method away");
+        // They do not open with this one: now it searches.
+        r.with(|w| w.dns_readiness = ResolverReadiness::Failed);
+        r.tick();
+        r.with(|w| {
+            w.working = vec![Disorder];
+            w.dns_readiness = ResolverReadiness::Ready { latency_ms: 21 };
+        });
+        r.tick();
+        assert_eq!(r.status().strategy, Some(Disorder));
+    }
+
+    /// Connected with Secure DNS on Auto and Cloudflare in use.
+    fn auto_dns(dns: DnsChoice, setup: impl FnOnce(&mut W)) -> Rig {
+        let mut r = Rig::new(Config { dns, ..Config::default() }, |w| {
+            w.blocked = true;
+            w.working = vec![FakeTtl];
+            w.dns_provider = Some("cloudflare");
+            w.dns_readiness = ResolverReadiness::Ready { latency_ms: 14 };
+            w.connect_ms = [40, 40, 40];
+            setup(w);
+        });
+        r.core.startup();
+        r
+    }
+
+    fn provider(r: &Rig) -> &'static str {
+        r.with(|w| w.dns_provider.unwrap())
+    }
+
+    #[test]
+    fn auto_dns_goes_to_the_provider_that_opens_more_without_a_new_search() {
+        let mut r = auto_dns(DnsChoice::Auto, |w| {
+            w.bad_address = vec![DnsProvider::Cloudflare, DnsProvider::Quad9];
+            w.closed = vec!["pastebin.com".into()];
+            w.connect_ms = [10, 900, 10];
+        });
+        let site = |r: &Rig| r.status().sites.iter().find(|s| s.name == "Pastebin").unwrap().state;
+        assert_eq!(site(&r), SiteState::NotOpened);
+        assert_eq!(r.with(|w| w.lookups.len()), 0, "the connection does not wait for it");
+        let before = r.with(|w| (w.calls.len(), w.pauses, w.baseline_probes));
+        r.tick();
+        r.tick();
+        assert_eq!(provider(&r), "cloudflare", "two rounds decide nothing");
+        r.tick();
+        assert_eq!(provider(&r), "google", "slower, but it opens more");
+        assert_eq!(r.with(|w| w.unlearned), 0, "the engine knew every address before it was used");
+        assert_eq!(site(&r), SiteState::Opened);
+        assert_eq!(r.core.cache.dns_provider(NET_A), Some(DnsProvider::Google));
+        // Neither the change nor the failures of our own measurement start a search or a check.
+        r.with(|w| w.closed.clear());
+        for _ in 0..8 {
+            r.tick();
+        }
+        assert_eq!(r.with(|w| (w.calls.len(), w.pauses, w.baseline_probes)), before);
+        assert_eq!((r.state(), r.with(|w| w.shots)), (State::Active, 3 * 3 * 7), "and it is not repeated");
+    }
+
+    #[test]
+    fn signs_of_trouble_delay_a_comparison_but_do_not_end_it() {
+        let faster = |w: &mut W| w.connect_ms = [400, 10, 400];
+        let mut r = auto_dns(DnsChoice::Auto, faster);
+        for _ in 0..3 {
+            // One lost packet per tick, as on a normal line.
+            r.bump(0, 1);
+            r.tick();
+        }
+        // The third one leads to a check; a later tick has the last round.
+        for _ in 0..6 {
+            r.tick();
+        }
+        assert_eq!((provider(&r), r.with(|w| w.shots)), ("google", 3 * 3 * 7));
+
+        // Trouble that does not end: the rounds would lie too far apart.
+        let mut r = auto_dns(DnsChoice::Auto, faster);
+        r.tick();
+        for _ in 0..45 {
+            r.bump(0, 5);
+            r.tick();
+        }
+        assert_eq!((provider(&r), r.with(|w| w.shots)), ("cloudflare", 3 * 7));
+        assert!(r.core.dns_trial.is_none());
+    }
+
+    #[test]
+    fn only_auto_compares_providers() {
+        for dns in [DnsChoice::Cloudflare, DnsChoice::Off, DnsChoice::Custom("https://dns.example/q".into())] {
+            let mut r = auto_dns(dns, |w| w.connect_ms = [400, 10, 10]);
+            for _ in 0..8 {
+                r.tick();
+            }
+            assert_eq!((provider(&r), r.with(|w| w.lookups.len())), ("cloudflare", 0));
+        }
+    }
+
+    #[test]
+    fn untreated_connections_change_nothing_and_are_no_failure() {
+        let mut r = auto_dns(DnsChoice::Auto, |w| {
+            w.untreated = true;
+            w.connect_ms = [400, 10, 10];
+        });
+        for _ in 0..20 {
+            r.tick();
+        }
+        assert_eq!((provider(&r), r.state()), ("cloudflare", State::Active));
+        assert_eq!(r.core.cache.dns_comparison(NET_A), None, "nothing was found out");
+        assert_eq!(r.with(|w| w.shots), 3 * 3 * 7, "and it waits before the next try");
+    }
+
+    #[test]
+    fn sites_that_need_no_method_are_compared_without_one() {
+        let mut r = auto_dns(DnsChoice::Auto, |w| {
+            w.blocked = false;
+            w.connect_ms = [100, 100, 30];
+        });
+        assert_eq!(r.state(), State::NotBlocked);
+        for _ in 0..3 {
+            r.tick();
+        }
+        assert_eq!((provider(&r), r.state()), ("quad9", State::NotBlocked));
+    }
+
+    #[test]
+    fn a_comparison_does_not_outlive_its_network() {
+        for round in [2, 3] {
+            let mut r = auto_dns(DnsChoice::Auto, |w| {
+                w.connect_ms = [400, 10, 400];
+                w.leave_after = round;
+            });
+            for _ in 0..round {
+                r.tick();
+            }
+            assert_eq!(provider(&r), "cloudflare", "left in round {round}");
+            assert_eq!(r.core.cache.dns_comparison(NET_A), None);
+            assert_eq!(r.core.cache.dns_comparison(NET_B), None);
+        }
+    }
+
+    #[test]
+    fn a_comparison_is_repeated_for_other_sites_and_after_a_day() {
+        let mut r = auto_dns(DnsChoice::Auto, |_| {});
+        for _ in 0..3 {
+            r.tick();
+        }
+        let (at, with) = r.core.cache.dns_comparison(NET_A).unwrap();
+        let shots = |r: &Rig| r.with(|w| w.shots);
+        let once = shots(&r);
+        let more = |r: &mut Rig| {
+            // Past the gap between two comparisons.
+            for _ in 0..45 {
+                r.tick();
+            }
+        };
+        more(&mut r);
+        assert_eq!(shots(&r), once, "a day has not passed");
+        r.core.cache.compared_dns(NET_A, DnsProvider::Cloudflare, with, at - DNS_COMPARE_SECS);
+        more(&mut r);
+        assert_eq!(shots(&r), 2 * once);
+        r.core.cache.compared_dns(NET_A, DnsProvider::Cloudflare, with + 1, r.clock.wall().as_secs());
+        for _ in 0..38 {
+            r.tick();
+        }
+        assert_eq!(shots(&r), 2 * once, "other sites, but too soon");
+        r.core.cache.compared_dns(NET_A, DnsProvider::Cloudflare, with + 1, at - 700);
+        more(&mut r);
+        assert_eq!(shots(&r), 3 * once);
+    }
+
+    #[test]
+    fn local_names_are_not_sent_to_the_providers() {
+        let mut cfg = Config { dns: DnsChoice::Auto, ..Config::default() };
+        crate::sites::add(&mut cfg.sites, "nas.home.arpa").unwrap();
+        crate::sites::add(&mut cfg.sites, "a.example").unwrap();
+        let mut r = Rig::new(cfg, |w| {
+            w.blocked = true;
+            w.working = vec![FakeTtl];
+            w.dns_provider = Some("cloudflare");
+            w.dns_readiness = ResolverReadiness::Ready { latency_ms: 14 };
+        });
+        r.core.startup();
+        r.tick();
+        let asked = r.with(|w| w.lookups.clone());
+        assert!(asked.iter().any(|(_, h)| h == "a.example"));
+        assert!(!asked.iter().any(|(_, h)| h.contains("home.arpa")), "{asked:?}");
     }
 
     #[test]
@@ -2588,6 +3536,7 @@ mod tests {
         r.with(|w| w.offline = true);
         r.bump(3, 0);
         r.tick();
+        r.wait_out();
         assert_eq!(r.state(), State::Offline);
         assert!(lock(&r.shared.engine).is_none());
         let (starts, probes) = r.with(|w| (w.starts, w.probes));
@@ -2613,6 +3562,7 @@ mod tests {
         let mut r = Rig::blocked(&[FakeTtl]);
         r.with(|w| w.offline = true);
         for _ in 0..4 { r.tick(); }
+        r.wait_out();
         assert_eq!(r.state(), State::Offline);
         assert!(lock(&r.shared.engine).is_none());
     }
@@ -2674,7 +3624,7 @@ mod tests {
         let probes = r.with(|w| w.probes);
         // The PC slept for 8 minutes: both clocks moved far past a tick.
         r.step(Duration::from_secs(8 * 60));
-        assert_eq!(r.with(|w| w.probes), probes + CHECK);
+        assert_eq!(r.with(|w| w.probes), probes + 2 + CHECK, "is there a network, then one check");
         assert_eq!(r.state(), State::Active);
         // A selection that takes long is not "sleep": the wait is measured on its own.
         r.core.begin_wait();
@@ -2843,13 +3793,15 @@ mod tests {
         // It breaks the control host: told apart from "offline" by a paused measurement.
         r.with(|w| w.broken = vec![FakeTtl]);
         r.bump(3, 0);
-        r.step(MIN); // past the cooldown after the last passed check
+        r.step(MIN); // past the cooldown after the last passed check, and long enough for sleep
+        r.wait_out();
         assert_eq!(r.state(), State::NoneWorks);
         assert!(!r.with(|w| w.paused));
         // The network dies.
         r.with(|w| w.offline = true);
         r.bump(3, 0);
         r.tick();
+        r.wait_out();
         assert_eq!(r.state(), State::Offline);
         assert!(lock(&r.shared.engine).is_none());
         r.with(|w| w.offline = false);
@@ -3168,6 +4120,7 @@ mod tests {
         r.with(|w| w.offline = true);
         r.bump(3, 0);
         r.tick();
+        r.wait_out();
         assert_eq!(r.state(), State::Offline);
         assert!(lock(&r.shared.engine).is_none());
         assert_eq!(r.with(|w| w.strategy), Some(FakeTtl), "last known strategy");
@@ -3182,6 +4135,7 @@ mod tests {
     fn offline_without_a_known_strategy_stops_engine() {
         let mut r = Rig::new(Config::default(), |w| w.offline = true);
         r.core.startup();
+        r.wait_out();
         assert_eq!(r.state(), State::Offline);
         assert!(lock(&r.shared.engine).is_none());
         assert_eq!(r.status().strategy, None);
@@ -3207,6 +4161,7 @@ mod tests {
         // Both dead: now it is the network.
         r.with(|w| w.dead.push("www.microsoft.com".into()));
         r.step(10 * MIN);
+        r.wait_out();
         assert_eq!(r.state(), State::Offline);
     }
 
@@ -3219,9 +4174,72 @@ mod tests {
         });
         r.bump(3, 0);
         r.tick();
+        r.wait_out();
         assert_eq!(r.state(), State::NoneWorks);
+        assert!(r.status().names_dead, "the panel says what is wrong");
         assert!(lock(&r.shared.engine).is_some());
         assert!(r.with(|w| w.paused));
+        r.with(|w| w.dead.clear());
+        for _ in 0..4 { r.tick(); }
+        assert_eq!(r.state(), State::Active);
+        assert!(!r.status().names_dead);
+    }
+
+    /// Two networks without a gateway address look the same but for the way out.
+    #[test]
+    fn another_way_out_is_another_network() {
+        let mut r = Rig::new(Config::default(), |w| {
+            w.netid = "asn:13335".to_owned();
+            w.way = Some(1);
+        });
+        r.core.startup();
+        let lookups = r.with(|w| w.isp_lookups);
+        // Seen once: a VPN that is coming up.
+        r.with(|w| w.way = Some(2));
+        r.tick();
+        r.with(|w| w.way = Some(1));
+        r.tick();
+        assert_eq!(r.with(|w| w.isp_lookups), lookups);
+        r.with(|w| w.way = Some(2));
+        r.tick();
+        r.tick();
+        assert_eq!(r.with(|w| w.isp_lookups), lookups + 1, "asked again who the provider is");
+        r.tick();
+        assert_eq!(r.with(|w| w.isp_lookups), lookups + 1);
+        // With a gateway address, that alone counts.
+        r.with(|w| w.netid = NET_A.to_owned());
+        r.tick();
+        let lookups = r.with(|w| w.isp_lookups);
+        r.with(|w| w.way = Some(3));
+        for _ in 0..3 { r.tick(); }
+        assert_eq!(r.with(|w| w.isp_lookups), lookups);
+    }
+
+    /// Sites that a new provider opens are known as open after a restart too.
+    #[test]
+    fn what_a_new_provider_opens_is_remembered() {
+        let mut r = Rig::blocked(&[FakeTtl]);
+        let mut sites = r.core.sites.clone();
+        let (last, all) = (sites.len() - 1, sites[0].hosts.clone());
+        assert!(!all.is_empty());
+        sites[last].open_hosts.clear();
+        sites[last].update_state(true);
+        assert!(!r.core.cache.update_sites(NET_A, FakeTtl, &sites));
+        r.core.sites = sites;
+        let of = DnsSituation {
+            netid: NET_A.to_owned(),
+            provider: DnsProvider::Cloudflare,
+            strategy: Some(FakeTtl),
+            sites: r.core.sites.iter().map(|s| (s.id.clone(), s.hosts.clone())).collect(),
+        };
+        let row = || dns_rounds::Row { sites: vec![Seen::Open { connect_ms: 9 }; of.sites.len()], doh_ms: None };
+        let rounds: Vec<Round> = (0..3).map(|_| [row(), row(), row()]).collect();
+        r.core.next_partial_retry = Some(Duration::MAX);
+        r.core.take_opened(&of, &rounds, 1);
+        let entry = r.core.cache.get(NET_A).unwrap();
+        assert!(entry.complete);
+        assert_eq!(entry.sites, r.core.sites);
+        assert_eq!(r.core.next_partial_retry, None);
     }
 
     #[test]

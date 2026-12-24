@@ -1,6 +1,6 @@
 [package]
 name = "karasu-dpi"
-version = "26.12.2"
+version = "26.12.3"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Windows tray DPI-bypass app"
@@ -27,11 +27,11 @@ toml = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 # Without "env-filter": it brings a regular expression engine, and the level is fixed.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "tracing-log"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "tracing-log"] }
 windivert = "0.6"
 windivert-sys = "0.10"
 windows = { version = "0.48", features = ["Win32_Foundation"] }
-windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # Test-only local DPI simulator (src/sim). Never part of a normal build.

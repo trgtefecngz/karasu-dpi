@@ -34,8 +34,10 @@ fn numbers(version: &str) -> Option<[u32; 3]> {
 fn newer(body: &[u8], current: &str) -> Result<Option<String>> {
     let release: Release = serde_json::from_slice(body).context("unexpected answer")?;
     let theirs = numbers(&release.tag_name).context("unexpected version")?;
-    let ours = numbers(current).context("own version")?;
-    Ok((theirs > ours).then(|| format!("{}.{}.{}", theirs[0], theirs[1], theirs[2])))
+    // A trial build is called `26.12.3-trial`; the release of that number is newer than it.
+    let (plain, trial) = current.split_once('-').map_or((current, false), |(v, _)| (v, true));
+    let ours = numbers(plain).context("own version")?;
+    Ok((theirs > ours || trial && theirs == ours).then(|| format!("{}.{}.{}", theirs[0], theirs[1], theirs[2])))
 }
 
 /// Blocks for some seconds at most.
@@ -73,6 +75,8 @@ mod tests {
             ("27.1.1", "26.12.9", Some("27.1.1")),
             ("v26.12.2", "26.12.2", None),
             ("v26.12.1", "26.12.2", None),
+            ("v26.12.2", "26.12.3-trial", None),
+            ("v26.12.3", "26.12.3-trial", Some("26.12.3")),
         ] {
             assert_eq!(ask(tag, current), Some(expected.map(str::to_owned)), "{tag}");
         }
@@ -80,7 +84,8 @@ mod tests {
             assert_eq!(ask(odd, "26.12.2"), None, "{odd}");
         }
         assert!(newer(b"not json", "26.12.2").is_err());
-        assert!(numbers(env!("CARGO_PKG_VERSION")).is_some());
+        // This very build can compare itself.
+        assert_eq!(ask("v1.0.0", env!("CARGO_PKG_VERSION")), Some(None));
     }
 
     #[test]

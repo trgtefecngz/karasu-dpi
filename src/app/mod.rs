@@ -6,7 +6,7 @@ pub mod control;
 #[cfg(any(test, feature = "preview"))]
 pub mod fake;
 pub mod text;
-mod win;
+pub(crate) mod win;
 
 use crate::auto::cache::Cache;
 use crate::auto::monitor::{self, State};
@@ -32,9 +32,11 @@ mod ui {
 }
 use ui::{
     Action, AddressRow, App, Cell as TestCell, Jump, Kf, Menu, MenuKind, Panel, SiteRow, StageCard,
-    TestRow, Tone, Tray, TrayMenu,
+    TestRow, Tone, Tray, TrayMenu, WaitingFor,
 };
 
+/// Pairs of corners the background can be lit from (`light` in ui/panel.slint).
+const LIGHTS: u32 = 6;
 /// Space between the panel and the screen edges.
 const MARGIN: f64 = 12.0;
 /// A tray click this soon after the panel lost the focus is the click that closed it.
@@ -48,7 +50,11 @@ const EXIT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Rows on one page of the test, of the site list, and of a site's addresses without and with
 /// suggestions above them. As many as fit without scrolling; the ui files have the same heights.
-const TEST_ROWS: usize = 4;
+const TEST_ROWS: usize = 6;
+/// While the two cards under the test have more to say and take a line each.
+const TEST_ROWS_WIDE: usize = 4;
+/// The longest text that fits a card of half the width.
+const HALF_CARD: usize = 32;
 const SITE_ROWS: usize = 6;
 const ADDRESS_ROWS: usize = 14;
 const ADDRESS_ROWS_REVIEW: usize = 8;
@@ -73,6 +79,8 @@ type CheckUpdate = dyn Fn() -> Result<Option<String>> + Send + Sync;
 struct Setup {
     backend: Backend,
     logs_dir: PathBuf,
+    /// Where the [report code](crate::report_code) is kept.
+    code_file: PathBuf,
     /// Started with Windows: connect at once and stay in the tray.
     quiet: bool,
     /// Fixed dark (true) or light theme; `None` follows Windows.
@@ -87,7 +95,6 @@ struct Setup {
 
 /// The release exe. Returns the process exit code.
 pub fn run() -> i32 {
-    platform::autostart::pin_exe();
     if !platform::is_elevated() {
         win::error_box("Karasu DPI needs administrator rights to work with network traffic.");
         return 5;
@@ -124,6 +131,7 @@ pub fn run() -> i32 {
     let setup = Setup {
         backend: real_backend(),
         logs_dir: platform::paths::logs_dir(),
+        code_file: platform::paths::report_code_path(),
         quiet: std::env::args().any(|a| a == platform::autostart::ARG),
         dark: None,
         stay: false,
@@ -155,8 +163,9 @@ fn real_backend() -> Backend {
                 sites::targets(cfg),
             )
         }),
-        diag: Box::new(|cfg, cancel, progress| {
+        diag: Box::new(|cfg, last_dns, cancel, progress| {
             let mut deps = diag::Deps::real(monitor::PROBE_TIMEOUT);
+            deps.last_dns = last_dns;
             deps.cancel = cancel;
             diag::run(&deps, cfg, progress)
         }),
@@ -167,7 +176,7 @@ fn real_backend() -> Backend {
         network: Box::new(crate::net::netid::current_link),
         network_poll: control::NETWORK_POLL,
         config_path: platform::paths::config_path(),
-        autostart: Box::new(platform::autostart::sync),
+        autostart: Box::new(platform::autostart::is_on),
         set_autostart: Box::new(platform::autostart::set),
     }
 }
@@ -202,7 +211,7 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
         sites: RefCell::new(Vec::new()),
         sites_changed: Cell::new(false),
         lists_sent: Cell::new(0),
-        search: RefCell::new(String::new()),
+        autostarts_sent: Cell::new(0),
         selected: RefCell::new(None),
         sites_page: Cell::new(0),
         address_page: Cell::new(0),
@@ -222,9 +231,11 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
         stay: setup.stay,
         hidden_at: Cell::new(None),
         started_at: Cell::new(None),
+        quiet_start: Cell::new(false),
         dark: setup.dark,
         theme: Cell::new(ThemeChoice::System),
         logs_dir: setup.logs_dir,
+        code_file: setup.code_file,
         exit_timer: slint::Timer::default(),
     });
     ui.wire();
@@ -237,7 +248,10 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
     with_ui(|ui| *ui.ctl.borrow_mut() = Some(ctl));
     let quiet = setup.quiet;
     if quiet {
-        with_ui(|ui| ui.send(Cmd::Connect));
+        with_ui(|ui| {
+            ui.quiet_start.set(true);
+            ui.send(Cmd::Connect);
+        });
     }
     instance.on_second_start(|| {
         let _ = slint::invoke_from_event_loop(|| with_ui(Ui::open_on_start));
@@ -282,13 +296,13 @@ struct Ui {
     ctl: RefCell<Option<Controller>>,
     /// The last state the worker told.
     view: RefCell<Option<View>>,
-    /// The user's list as the panel shows it. Changes are sent as one when the user leaves the
-    /// page, because some of them reconnect.
+    /// The user's list as the panel shows it.
     sites: RefCell<Vec<Site>>,
     sites_changed: Cell<bool>,
     /// How many lists were sent; the worker says how many it has taken over.
     lists_sent: Cell<u32>,
-    search: RefCell<String>,
+    /// The same for the switch "Start with Windows".
+    autostarts_sent: Cell<u32>,
     /// The site whose addresses are shown.
     selected: RefCell<Option<SiteId>>,
     sites_page: Cell<usize>,
@@ -313,11 +327,14 @@ struct Ui {
     stay: bool,
     /// When the panel last lost the focus.
     hidden_at: Cell<Option<Instant>>,
+    /// Started with Windows, and nothing has come of the first connection yet.
+    quiet_start: Cell<bool>,
     /// When the panel was opened by starting the app; see [`START_GRACE`].
     started_at: Cell<Option<Instant>>,
     dark: Option<bool>,
     theme: Cell<ThemeChoice>,
     logs_dir: PathBuf,
+    code_file: PathBuf,
     /// Runs from the Exit command on.
     exit_timer: slint::Timer,
 }
@@ -410,11 +427,6 @@ impl Ui {
         a.set_methods(strings(
             std::iter::once("Auto").chain(text::METHODS.iter().map(|(_, name, _)| *name)),
         ));
-        // One of a few pairs of corners, another one with each start.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        self.panel.set_light((nanos / 100 % 6) as i32);
 
         a.on_act(|action| with_ui(|ui| ui.act(action)));
         a.on_follow(|_| with_ui(Ui::follow));
@@ -436,9 +448,8 @@ impl Ui {
         a.on_save_profile(|| with_ui(|ui| ui.send(Cmd::SaveProfile)));
         a.on_delete_profile(|| with_ui(|ui| ui.send(Cmd::DeleteProfile)));
 
-        a.on_search(|q| {
+        a.on_search(|| {
             with_ui(|ui| {
-                *ui.search.borrow_mut() = q.into();
                 ui.sites_page.set(0);
                 ui.show_sites();
             });
@@ -544,11 +555,28 @@ impl Ui {
             });
         });
 
+        a.on_apply(|| with_ui(|ui| ui.send(Cmd::Apply)));
+        a.on_discard(|| {
+            with_ui(|ui| {
+                // The list from before a removal would bring the changes back.
+                if ui.undo.borrow().is_some() {
+                    ui.clear_toast();
+                }
+                ui.send(Cmd::Discard);
+            });
+        });
         a.on_run_test(|| with_ui(Ui::run_test));
         a.on_copy_report(|| with_ui(Ui::copy_report));
         a.on_go_test(|p| with_ui(|ui| ui.go_test(p)));
 
-        a.on_set_autostart(|on| with_ui(|ui| ui.send(Cmd::SetAutostart(on))));
+        a.on_set_autostart(|on| {
+            with_ui(|ui| {
+                // Windows takes a moment. The switch follows the hand; it goes back if that fails.
+                ui.app().set_autostart(on);
+                ui.autostarts_sent.set(ui.autostarts_sent.get().wrapping_add(1));
+                ui.send(Cmd::SetAutostart(on));
+            });
+        });
         a.on_set_dark(|dark| {
             let theme = if dark { ThemeChoice::Obsidian } else { ThemeChoice::Paper };
             with_ui(|ui| ui.send(Cmd::SetTheme(theme)));
@@ -558,6 +586,8 @@ impl Ui {
                 ui.send(Cmd::SetCheckUpdates(on));
                 if !on {
                     ui.app().set_update("".into());
+                    // Forgotten with it, or "Up to date" would be said of a newer version.
+                    ui.update_checked.set(None);
                     ui.show_update();
                 }
             });
@@ -659,6 +689,7 @@ impl Ui {
         let a = self.app();
         if !a.get_open() {
             a.set_advanced(false);
+            self.move_lights();
         }
         self.panel.invoke_reset();
         a.set_open(true);
@@ -699,6 +730,15 @@ impl Ui {
         }
         self.tray.set_dark(win::taskbar_dark());
         win::set_menu_theme(dark);
+    }
+
+    /// The two lights of the background go to another pair of corners. No animation: moving them
+    /// draws the whole panel anew for every picture, while the page is changing already.
+    fn move_lights(&self) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        self.panel.set_light(other_light(self.panel.get_light(), nanos / 100));
     }
 
     /// Fit the panel to the screen and put it into its corner.
@@ -803,13 +843,17 @@ impl Ui {
         a.set_tab(tab);
         if !a.get_advanced() {
             a.set_advanced(true);
+            self.move_lights();
             self.place();
         }
     }
 
     fn show_compact(&self) {
         self.leave_sites();
-        self.app().set_advanced(false);
+        if self.app().get_advanced() {
+            self.app().set_advanced(false);
+            self.move_lights();
+        }
         self.place();
     }
 
@@ -837,7 +881,12 @@ impl Ui {
 
     /// The worker is gone; its supervisor and the engine went with it.
     fn crashed(&self) {
-        *self.view.borrow_mut() = None;
+        // What moved ahead of the worker goes back to what it last told: nobody will act on it.
+        if let Some(v) = self.view.borrow_mut().take() {
+            self.app().set_autostart(v.autostart);
+            *self.sites.borrow_mut() = v.sites;
+        }
+        self.clear_toast();
         self.show_face(&text::Face {
             tone: text::Tone::Error,
             title: "Something went wrong",
@@ -851,6 +900,9 @@ impl Ui {
         });
         let a = self.app();
         a.set_busy(false);
+        a.set_waiting("".into());
+        a.set_applying(false);
+        a.set_waiting_for(WaitingFor::default());
         a.set_can_change(false);
         a.set_can_retry(false);
         a.set_can_give_up(false);
@@ -858,9 +910,11 @@ impl Ui {
         a.set_reporting(false);
         self.menu.set_can_test(false);
         self.tray.set_can_test(false);
+        self.show_sites();
     }
 
     fn act(&self, action: Action) {
+        self.quiet_start.set(false);
         match action {
             Action::None => {}
             Action::Connect => {
@@ -931,11 +985,18 @@ impl Ui {
     fn copy_report(&self) {
         let report = self.view.borrow().as_ref().map(|v| {
             let mut cfg = Config {
-                sites: v.sites.clone(),
+                sites: v.running().sites.clone(),
                 ..Config::default()
             };
-            cfg.apply_network_settings(v.network.clone());
-            compare::report(&cfg, v.comparison.as_deref(), text::face(v).title, &platform::windows_version())
+            cfg.apply_network_settings(v.running().network.clone());
+            let code = crate::report_code::load_or_create(&self.code_file);
+            compare::report(
+                &cfg,
+                v.comparison.as_deref(),
+                text::face(v).title,
+                &platform::windows_version(),
+                code.as_deref(),
+            )
         });
         let Some(report) = report else {
             return;
@@ -972,6 +1033,9 @@ impl Ui {
     }
 
     fn undo(&self) {
+        if !self.app().get_can_change() {
+            return;
+        }
         let before = self.undo.borrow_mut().take();
         self.clear_toast();
         if let Some(before) = before {
@@ -984,6 +1048,9 @@ impl Ui {
 
     /// Returns whether the text was accepted.
     fn add_site(&self, title: &str, host: &str) -> bool {
+        if !self.app().get_can_change() {
+            return false;
+        }
         let added = sites::add(&mut self.sites.borrow_mut(), host);
         match added {
             Ok(i) => {
@@ -994,7 +1061,7 @@ impl Ui {
                     }
                     sites[i].title().to_owned()
                 };
-                self.search.borrow_mut().clear();
+                self.app().set_search_text("".into());
                 self.sites_page.set(i / SITE_ROWS);
                 self.sites_edited();
                 self.toast(&format!("{name} is on the list"), Tone::Good, None);
@@ -1026,6 +1093,9 @@ impl Ui {
 
     /// Change the open site, or say why that is not possible.
     fn try_edit(&self, f: impl FnOnce(&mut Site) -> Result<(), &'static str>) -> bool {
+        if !self.app().get_can_change() {
+            return false;
+        }
         let done = {
             let id = self.selected.borrow();
             let mut sites = self.sites.borrow_mut();
@@ -1047,7 +1117,7 @@ impl Ui {
             self.app().set_toast_undo(false);
         }
         self.sites_changed.set(true);
-        self.show_sites();
+        self.send_sites();
     }
 
     /// Show one site, or the list for `None`.
@@ -1071,8 +1141,8 @@ impl Ui {
         a.set_address_edit(false);
         a.set_removing(false);
         a.set_adding(false);
-        if self.selected.borrow_mut().take().is_some() || !self.search.borrow().is_empty() {
-            self.search.borrow_mut().clear();
+        if self.selected.borrow_mut().take().is_some() || !a.get_search_text().is_empty() {
+            a.set_search_text("".into());
             self.show_sites();
         }
     }
@@ -1116,9 +1186,11 @@ impl Ui {
         let results = view.as_ref().map_or(&none, |v| &v.results);
         let index = text::ResultIndex::new(results);
         let sites = self.sites.borrow();
+        let waits: &[SiteId] = view.as_ref().map_or(&[], |v| &v.waiting.sites);
         let row = |i: usize, site: &Site| {
             let (letter, category) = face_of(site);
-            let (status, tone) = index.label(site);
+            let waiting = waits.contains(&site.id());
+            let (status, tone) = if waiting { (text::WAITS, text::Tone::Off) } else { index.label(site) };
             SiteRow {
                 index: i as i32,
                 title: site.title().into(),
@@ -1129,10 +1201,11 @@ impl Ui {
                 status: status.into(),
                 tone: tone.into(),
                 on: site.enabled(),
+                waiting,
             }
         };
 
-        let query = self.search.borrow();
+        let query = a.get_search_text();
         let hits: Vec<(usize, &Site)> = sites.iter().enumerate().filter(|(_, s)| s.matches(&query)).collect();
         let last = pages(hits.len(), SITE_ROWS) - 1;
         self.sites_page.set(self.sites_page.get().min(last));
@@ -1147,12 +1220,11 @@ impl Ui {
         let enabled = sites.iter().filter(|s| s.enabled()).count();
         let count = if sites.len() == 1 { "1 site".to_owned() } else { format!("{} sites", sites.len()) };
         a.set_sites_summary(format!("{count} · {enabled} enabled").into());
-        let connected = view.as_ref().is_some_and(|v| matches!(v.phase, Phase::On(_)));
         a.set_sites_note(
-            if self.sites_changed.get() && connected {
-                "Your changes apply when you leave this page."
-            } else {
+            if waits.is_empty() {
                 "Catalogue updates keep your switches and your own addresses."
+            } else {
+                "Press Apply above to use the marked changes."
             }
             .into(),
         );
@@ -1161,6 +1233,8 @@ impl Ui {
         let open = id.and_then(|id| sites.iter().enumerate().find(|(_, s)| s.id() == id));
         a.set_detail(open.is_some());
         let Some((i, site)) = open else {
+            // The line on top is for the open site; it would stay after "Back".
+            a.set_discovering(false);
             return;
         };
         let mut all = site.addresses();
@@ -1228,9 +1302,11 @@ impl Ui {
         self.update_asking.set(false);
         match found {
             Ok(version) => {
-                self.update_checked.set(Some(Instant::now()));
-                let wanted = self.view.borrow().as_ref().is_some_and(|v| v.preferences.auto_check_updates);
-                self.app().set_update(version.filter(|_| wanted).unwrap_or_default().into());
+                // An answer nobody wants any more counts for nothing.
+                if self.view.borrow().as_ref().is_some_and(|v| v.preferences.auto_check_updates) {
+                    self.update_checked.set(Some(Instant::now()));
+                    self.app().set_update(version.unwrap_or_default().into());
+                }
             }
             Err(e) => tracing::debug!("no answer about updates: {e:#}"),
         }
@@ -1306,6 +1382,8 @@ impl Ui {
             .borrow()
             .as_ref()
             .is_some_and(|old| old.note_count != v.note_count);
+        let check_again = v.preferences.auto_check_updates
+            && self.view.borrow().as_ref().is_some_and(|old| !old.preferences.auto_check_updates);
         // During a test the worker still shows the list from before it.
         if !self.sites_changed.get() && v.lists_taken == self.lists_sent.get() {
             self.sites.borrow_mut().clone_from(&v.sites);
@@ -1315,7 +1393,25 @@ impl Ui {
         self.show_network(&v);
         self.show_test(&v);
         let note = v.note.clone().filter(|_| news);
+        // Started with Windows, and the network never came: without a word nobody would notice.
+        let unseen = v.phase == Phase::InternetLost && self.quiet_start.get();
+        if unseen || matches!(v.phase, Phase::On(State::Active | State::NotBlocked | State::NoneWorks)) {
+            self.quiet_start.set(false);
+        }
+        let unwanted = !v.preferences.auto_check_updates;
         *self.view.borrow_mut() = Some(v);
+        // An answer that came between the click and this view was taken for a wanted one.
+        if unwanted && (self.update_checked.take().is_some() || !self.app().get_update().is_empty()) {
+            self.app().set_update("".into());
+            self.show_update();
+        }
+        // Switched on again: ask now, not at the next look.
+        if check_again {
+            self.look_for_update();
+        }
+        if unseen && !self.app().get_open() {
+            self.open_on_start();
+        }
         self.show_sites();
         if first {
             self.show_update();
@@ -1370,11 +1466,22 @@ impl Ui {
         let leaving = v.phase == Phase::Stopping { restart: false };
         a.set_busy(testing || reporting || leaving
             || matches!(v.phase, Phase::Stopping { .. }
-                | Phase::On(State::Starting | State::Searching | State::Reconnecting)));
+                | Phase::On(State::Starting | State::Searching | State::Reconnecting | State::Waiting)));
         a.set_testing(testing);
         a.set_reporting(reporting);
         let free = !(testing || reporting || leaving);
         a.set_can_change(free);
+        a.set_waiting(text::waiting(v).into());
+        a.set_applying(v.applying);
+        a.set_waiting_for(WaitingFor {
+            mode: v.waiting.mode,
+            method: v.waiting.method,
+            isp: v.waiting.isp,
+            dns: v.waiting.dns,
+            quic: v.waiting.quic,
+            udp: v.waiting.udp,
+            sites: !v.waiting.sites.is_empty(),
+        });
         self.menu.set_can_test(free);
         self.tray.set_can_test(free);
         a.set_can_give_up(matches!(v.phase, Phase::On(State::Failed(_))));
@@ -1385,15 +1492,18 @@ impl Ui {
             .any(|r| matches!(r.state, SiteState::NotOpened | SiteState::Partial));
         a.set_can_retry(match v.phase {
             Phase::On(State::NoneWorks) => true,
-            Phase::On(State::Active) => closed && v.network.strategy == StrategyChoice::Auto,
+            Phase::On(State::Active) => closed && v.running().network.strategy == StrategyChoice::Auto,
             _ => false,
         });
-        a.set_autostart(v.autostart);
+        if v.autostart_taken == self.autostarts_sent.get() {
+            a.set_autostart(v.autostart);
+        }
         a.set_check_updates(v.preferences.auto_check_updates);
 
-        let t = text::tally(v);
+        let used = v.running();
+        let t = text::tally(&used);
         let judged = t.total > 0 && t.unchecked < t.total;
-        let enabled = v.sites.iter().filter(|s| s.enabled()).count();
+        let enabled = used.sites.iter().filter(|s| s.enabled()).count();
         a.set_sites_value(if judged {
             format!("{} / {} OK", t.open, t.total)
         } else if v.sites.is_empty() {
@@ -1448,6 +1558,13 @@ impl Ui {
         a.set_dns_value(text::dns_name(&v.network.dns).into());
         a.set_dns_detail(detail.into());
         a.set_dns_tone(tone.into());
+        a.set_dns_quiet(v.runtime.dns_quiet);
+        a.set_dns_note(match &v.network.dns {
+            _ if v.runtime.dns_quiet => crate::health::QUIET,
+            DnsChoice::Auto => text::DNS_AUTO,
+            _ => "",
+        }
+        .into());
         let custom = matches!(v.network.dns, DnsChoice::Custom(_));
         let row = DNS_ROWS
             .iter()
@@ -1521,7 +1638,7 @@ impl Ui {
             Some(s) => format!("Running stage {}/3: {}…", s.index() + 1, s.name()),
             None => match v.phase {
                 Phase::Diag { step, total } => format!("Creating the full report, step {step} of {total}…"),
-                _ => "Compare Pass-through, DNS only and DNS + DPI".to_owned(),
+                _ => test_remark(v),
             },
         }
         .into());
@@ -1529,14 +1646,25 @@ impl Ui {
         let cards = Stage::ALL.map(|s| stage_card(s, c, running, best));
         a.set_stages(ModelRc::new(VecModel::from_iter(cards)));
 
+        let (line, word, tone) = internet(v);
+        let note = engine_failure(v).unwrap_or_default();
+        let wide = !note.is_empty() || line.chars().count() > HALF_CARD;
+        let on_page = if wide { TEST_ROWS_WIDE } else { TEST_ROWS };
+        a.set_test_wide(wide);
+        a.set_test_lines(on_page as i32);
+        a.set_internet(line.into());
+        a.set_internet_word(word.into());
+        a.set_internet_tone(tone);
+        a.set_test_note(note.into());
+
         let count = c.map_or(0, |c| c.sites.len());
-        let last = pages(count, TEST_ROWS) - 1;
+        let last = pages(count, on_page) - 1;
         self.test_page.set(self.test_page.get().min(last));
         let page = self.test_page.get();
         a.set_test_page(page as i32);
         a.set_test_pages(last as i32 + 1);
         let rows = c.into_iter().flat_map(|c| {
-            (page * TEST_ROWS..count.min((page + 1) * TEST_ROWS)).map(|i| TestRow {
+            (page * on_page..count.min((page + 1) * on_page)).map(|i| TestRow {
                 site: v
                     .sites
                     .iter()
@@ -1552,19 +1680,13 @@ impl Ui {
         a.set_health(health.into());
         a.set_health_word(word.into());
         a.set_health_tone(tone);
-        a.set_test_note(test_note(v).into());
 
         let (value, detail, tone) = match (running, c) {
             (Some(s), _) => ("Testing…".to_owned(), format!("Stage {} of 3", s.index() + 1), Tone::Busy),
             (None, Some(c)) if c.engine_error.is_some() => (error_name(c.engine_error.as_deref()), "3-stage compare".to_owned(), Tone::Error),
             (None, Some(c)) => {
-                let last = c.stages.iter().rev().find_map(StageResult::summary);
-                let (open, all, ms) = last.unwrap_or((0, 0, None));
-                (
-                    ms.map_or_else(|| format!("{open} / {all}"), |ms| format!("{open} / {all} · {ms} ms")),
-                    "3-stage compare".to_owned(),
-                    if open == all { Tone::Good } else { Tone::Warning },
-                )
+                let (value, tone) = last_result(c);
+                (value, "3-stage compare".to_owned(), tone)
             }
             (None, None) => match &v.phase {
                 Phase::On(State::Failed(m)) => (error_name(Some(m)), "3-stage compare".to_owned(), Tone::Error),
@@ -1582,6 +1704,19 @@ fn error_name(message: Option<&str>) -> String {
     message
         .and_then(text::win32_code)
         .map_or_else(|| "Engine error".to_owned(), |c| format!("Error {c}"))
+}
+
+/// What the last stage that was measured opened.
+fn last_result(c: &Comparison) -> (String, Tone) {
+    let last = c.stages.iter().rev().find_map(StageResult::summary);
+    let (open, all, ms) = last.unwrap_or((0, 0, None));
+    if all == 0 {
+        return ("No sites".to_owned(), Tone::Off);
+    }
+    (
+        ms.map_or_else(|| format!("{open} / {all}"), |ms| format!("{open} / {all} · {ms} ms")),
+        if open == all { Tone::Good } else { Tone::Warning },
+    )
 }
 
 /// The stage that opened most; of equals the later one.
@@ -1621,9 +1756,10 @@ fn stage_card(s: Stage, c: Option<&Comparison>, running: Option<Stage>, best: Op
             Some(r) => {
                 let (open, all, ms) = r.summary().unwrap_or_default();
                 (
-                    format!("{open} / {all}"),
+                    if all == 0 { "–".to_owned() } else { format!("{open} / {all}") },
                     match ms {
                         _ if !r.network_ok() => "No network".to_owned(),
+                        _ if all == 0 => "No sites".to_owned(),
                         Some(ms) => format!("Avg {ms} ms"),
                         None => "No site opened".to_owned(),
                     },
@@ -1653,55 +1789,78 @@ fn test_cell(c: &Comparison, s: Stage, site: usize) -> TestCell {
     TestCell { text: text.into(), tone }
 }
 
-/// The driver and engine apart from the sites: what is known, one word and its colour.
-fn health(v: &View) -> (String, &'static str, Tone) {
-    if matches!(v.phase, Phase::Testing(_) | Phase::Diag { .. }) {
-        return ("WinDivert 2.2 · Being tested".to_owned(), "Testing…", Tone::Busy);
-    }
-    let failed = match &v.phase {
-        Phase::On(State::Failed(m)) => Some(m.as_str()),
-        Phase::On(_) => None,
-        _ => v.comparison.as_ref().and_then(|c| c.engine_error.as_deref()),
-    };
-    if let Some(m) = failed {
-        let what = text::win32_code(m).map_or_else(|| "stopped with an error".to_owned(), |c| format!("blocked (code {c})"));
-        return (format!("WinDivert 2.2 {what}"), "Error", Tone::Error);
-    }
-    match (v.runtime.packets, &v.comparison) {
-        (monitor::PacketActivity::Dpi(s), _) => {
-            (format!("WinDivert 2.2 · Active · {}", text::strategy_name(s)), "Healthy", Tone::Good)
+/// The Internet connection itself, as the last test found it.
+fn internet(v: &View) -> (String, &'static str, Tone) {
+    let c = v.comparison.as_deref();
+    match c.and_then(|c| Some((c.internet_sentence()?, c.internet.as_ref()?.verdict().0))) {
+        // The word beside it says that it works.
+        Some((line, crate::health::Verdict::Fine)) => {
+            let rest = line.strip_prefix("Your Internet works.").unwrap_or(&line).trim();
+            let rest = rest.trim_end_matches('.');
+            (if rest.is_empty() { "Ordinary sites answer" } else { rest }.to_owned(), "Works", Tone::Good)
         }
-        (monitor::PacketActivity::PassThrough, _) => {
-            ("WinDivert 2.2 · Running · Pass-through".to_owned(), "Healthy", Tone::Good)
-        }
-        (_, Some(c)) if c.stages[2] != StageResult::Pending => {
-            ("WinDivert 2.2 · Worked in the last test".to_owned(), "Healthy", Tone::Good)
-        }
-        _ => ("WinDivert 2.2 · Not running".to_owned(), "Not checked", Tone::Off),
+        Some((line, crate::health::Verdict::Trouble)) => (line, "Problem", Tone::Error),
+        Some((line, crate::health::Verdict::Unclear)) => (line, "Not clear", Tone::Warning),
+        None if matches!(v.phase, Phase::Testing(_)) => ("Measuring without the app…".to_owned(), "Testing…", Tone::Busy),
+        None => ("Measured during the test".to_owned(), "Not checked", Tone::Off),
     }
 }
 
-fn test_note(v: &View) -> String {
-    let c = v.comparison.as_deref();
-    let failed = match &v.phase {
-        Phase::On(State::Failed(m)) => Some(m.as_str()),
-        _ => c.and_then(|c| c.engine_error.as_deref()),
-    };
-    if let Some(m) = failed {
-        return text::explain_failure(m);
+/// The driver and engine apart from the sites: what is known, one word and its colour.
+fn health(v: &View) -> (String, &'static str, Tone) {
+    if matches!(v.phase, Phase::Testing(_) | Phase::Diag { .. }) {
+        return ("Being tested".to_owned(), "Testing…", Tone::Busy);
     }
-    let Some(c) = c else {
-        return "The summary numbers your own sites instead of naming them.".to_owned();
-    };
-    if c.method_breaks_a_control() {
-        "An ordinary site stopped answering with this method.".to_owned()
-    } else if c.stages.iter().any(|s| matches!(s, StageResult::Measured { .. }) && !s.network_ok()) {
-        "No control host answered, so the sites have no verdict.".to_owned()
-    } else if c.left_out > 0 {
-        format!("The first {} sites were measured; {} were left out.", c.sites.len(), c.left_out)
-    } else {
-        "The summary numbers your own sites instead of naming them.".to_owned()
+    if let Some(m) = engine_error(v) {
+        let what = text::win32_code(m).map_or_else(|| "Stopped with an error".to_owned(), |c| format!("Blocked (code {c})"));
+        return (what, "Error", Tone::Error);
     }
+    match (v.runtime.packets, &v.comparison) {
+        (monitor::PacketActivity::Dpi(s), _) => {
+            (format!("Active · {}", text::strategy_name(s)), "Healthy", Tone::Good)
+        }
+        (monitor::PacketActivity::PassThrough, _) => {
+            ("Running · Pass-through".to_owned(), "Healthy", Tone::Good)
+        }
+        (_, Some(c)) if c.engine_error.is_none() && c.stages[2] != StageResult::Pending => {
+            ("Worked in the last test".to_owned(), "Healthy", Tone::Good)
+        }
+        _ => ("Not running".to_owned(), "Not checked", Tone::Off),
+    }
+}
+
+/// The engine's error that still says something: that of the connection, or of the last test while
+/// there is no connection that has started an engine since.
+fn engine_error(v: &View) -> Option<&str> {
+    match &v.phase {
+        Phase::On(State::Failed(m)) => Some(m),
+        Phase::On(_) => None,
+        _ => v.comparison.as_deref().and_then(|c| c.engine_error.as_deref()),
+    }
+}
+
+/// Why the engine did not run, and what to do about it.
+fn engine_failure(v: &View) -> Option<String> {
+    engine_error(v).map(text::explain_failure)
+}
+
+/// What there is to say about the result, under the title of the page.
+fn test_remark(v: &View) -> String {
+    match v.comparison.as_deref() {
+        Some(c) if c.method_breaks_a_control() => "An ordinary site stopped answering with this method.".to_owned(),
+        Some(c) if c.stages.iter().any(|s| matches!(s, StageResult::Measured { .. }) && !s.network_ok()) => {
+            "No control host answered, so the sites have no verdict.".to_owned()
+        }
+        Some(c) if c.left_out > 0 => {
+            format!("The first {} sites were measured; {} were left out.", c.sites.len(), c.left_out)
+        }
+        _ => "Compare Pass-through, DNS only and DNS + DPI".to_owned(),
+    }
+}
+
+/// Any pair of corners but the one that is lit now.
+fn other_light(now: i32, random: u32) -> i32 {
+    (now + 1 + (random % (LIGHTS - 1)) as i32).rem_euclid(LIGHTS as i32)
 }
 
 fn with_hwnd(window: &slint::Window, f: impl FnOnce(*mut std::ffi::c_void)) {
@@ -1711,4 +1870,65 @@ fn with_hwnd(window: &slint::Window, f: impl FnOnce(*mut std::ffi::c_void)) {
             f(h.hwnd.get() as *mut std::ffi::c_void);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A test of an empty list: the control hosts answered, there was no site to ask.
+    fn nothing_measured() -> Comparison {
+        let empty = StageResult::Measured { sites: Vec::new(), controls: vec![true], wrong_certs: 0 };
+        Comparison {
+            internet: None,
+            dns_seen: None,
+            sites: Vec::new(),
+            left_out: 0,
+            stages: [empty.clone(), empty, StageResult::Skipped(Skip::NoMethodNeeded)],
+            method: None,
+            dns: compare::DnsOutcome::Off,
+            engine_error: None,
+        }
+    }
+
+    #[test]
+    fn an_old_driver_error_does_not_stand_beside_a_healthy_engine() {
+        let mut c = nothing_measured();
+        c.engine_error = Some("WinDivertOpen failed: win32 error 1275".to_owned());
+        c.stages[2] = StageResult::Skipped(Skip::Engine);
+        let mut v = text::tests::view(Phase::Off);
+        v.comparison = Some(Arc::new(c));
+        // Nothing has run since: the error is what is known.
+        assert_eq!(health(&v).1, "Error");
+        assert!(engine_failure(&v).is_some());
+        v.phase = Phase::On(State::Active);
+        v.runtime.packets = monitor::PacketActivity::Dpi(crate::engine::StrategyId::Disorder);
+        assert_eq!(health(&v).1, "Healthy");
+        assert_eq!(engine_failure(&v), None);
+        // Still connecting: neither the old error nor a clean bill.
+        v.phase = Phase::On(State::Starting);
+        v.runtime.packets = monitor::PacketActivity::Stopped;
+        assert_eq!(health(&v).1, "Not checked");
+        assert_eq!(engine_failure(&v), None);
+    }
+
+    #[test]
+    fn an_empty_list_is_not_counted_as_nought_of_nought() {
+        let c = nothing_measured();
+        assert_eq!(last_result(&c), ("No sites".to_owned(), Tone::Off));
+        let card = stage_card(Stage::PassThrough, Some(&c), None, best_stage(&c));
+        assert_eq!((card.metric.as_str(), card.detail.as_str()), ("–", "No sites"));
+    }
+
+    #[test]
+    fn the_lights_never_stay_where_they_are() {
+        for now in 0..LIGHTS as i32 {
+            let mut seen: Vec<i32> = (0..100).map(|random| other_light(now, random)).collect();
+            assert!(!seen.contains(&now));
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), LIGHTS as usize - 1, "every other pair can come");
+            assert!((0..LIGHTS as i32).contains(&other_light(now, u32::MAX)));
+        }
+    }
 }

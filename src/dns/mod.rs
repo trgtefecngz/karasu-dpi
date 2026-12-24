@@ -32,6 +32,17 @@ pub fn warm_names(targets: &[String]) -> Vec<String> {
 /// a name that is cached never reaches the DNS interceptor, so its IP would stay unknown to the
 /// engine until the cache entry expires. Loaded from System32 only. Returns whether it ran.
 pub fn flush_resolver_cache() -> bool {
+    let ok = flush_quietly();
+    if ok {
+        tracing::info!("flushed the Windows DNS cache");
+    } else {
+        tracing::warn!("the Windows DNS cache could not be flushed");
+    }
+    ok
+}
+
+/// [`flush_resolver_cache`] without a line in the log.
+pub(crate) fn flush_quietly() -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -49,21 +60,13 @@ pub fn flush_resolver_cache() -> bool {
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
         if h.is_null() {
-            tracing::warn!("cannot load dnsapi.dll, DNS cache not flushed");
             return false;
         }
         let Some(f) = GetProcAddress(h, c"DnsFlushResolverCache".as_ptr().cast()) else {
-            tracing::warn!("DnsFlushResolverCache not found, DNS cache not flushed");
             return false;
         };
         let f: unsafe extern "system" fn() -> i32 = std::mem::transmute(f);
-        let ok = f() != 0;
-        if ok {
-            tracing::info!("flushed the Windows DNS cache");
-        } else {
-            tracing::warn!("DnsFlushResolverCache failed");
-        }
-        ok
+        f() != 0
     }
 }
 

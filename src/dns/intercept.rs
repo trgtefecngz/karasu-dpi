@@ -8,13 +8,17 @@
 //!   destination may be a private resolver (the router): that is intended, the answer comes from
 //!   DoH either way.
 //! - The recv thread never blocks on the network: each query goes into a bounded queue (256
-//!   jobs) served by 4 worker threads. A full queue re-injects the original query.
+//!   jobs) served by [`WORKERS`] threads.
 //! - A worker resolves the query over DoH and injects the answer as an **inbound** packet:
 //!   addresses and ports swapped, TTL 64, fresh IP/UDP checksums, and a copy of the original
 //!   WinDivert address with `Outbound = false` (IfIdx/SubIfIdx kept, which is how WinDivert
 //!   routes an injected inbound packet to the right interface). The query is dropped.
-//! - Any failure (DoH error/timeout, unparsable packet, send error, panic) re-injects the
-//!   original query unchanged: the PC never ends up without DNS.
+//! - Any failure (DoH error/timeout, unparsable packet, send error, panic), a full queue and a
+//!   query that waited longer than [`MAX_AGE`] re-inject the original query unchanged: the PC never
+//!   ends up without DNS.
+//! - Except for the user's sites while Secure DNS works at all: the system resolver may give a
+//!   false address, and Windows would keep it. Another provider is asked, and if that fails too the
+//!   answer is SERVFAIL, which is not kept.
 //! - Answers for target hosts feed [`TargetIps`] (A/AAAA, following CNAME chains within the
 //!   answer, TTL clamped to 60 s..1 h).
 //! - Size rule: a client without EDNS gets at most 512 bytes, one with EDNS gets
@@ -54,7 +58,9 @@ use crate::targets::SuffixSet;
 pub const PRIORITY: i16 = 50;
 /// WinDivert filter of the DNS handle.
 pub const FILTER: &str = "outbound and udp and udp.DstPort == 53 and !loopback";
-const WORKERS: usize = 4;
+const WORKERS: usize = 16;
+/// A query older than this has been repeated by the client already.
+const MAX_AGE: Duration = Duration::from_secs(2);
 const QUEUE_CAPACITY: usize = 256;
 /// Queries with a larger UDP payload are not queued (real queries are far smaller).
 const MAX_QUERY_PAYLOAD: usize = 4096;
@@ -71,6 +77,11 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 pub trait Resolver: Send + Sync {
     fn resolve(&self, query_wire: &[u8]) -> Result<Vec<u8>>;
 
+    /// Ask another provider than the one in use, for one query that failed there.
+    fn resolve_elsewhere(&self, _query_wire: &[u8]) -> Result<Vec<u8>> {
+        anyhow::bail!("there is no other provider")
+    }
+
     /// Provider and circuit-breaker state for [`DnsStats`]. Plain resolvers have none.
     fn status(&self) -> ResolverStatus {
         ResolverStatus::default()
@@ -78,6 +89,11 @@ pub trait Resolver: Send + Sync {
 
     /// Advance a background recovery check, even when the desktop is idle.
     fn poll(&self) {}
+
+    /// Use this provider from now on; false when that is not possible.
+    fn prefer(&self, _provider: &str, _latency_ms: u64) -> bool {
+        false
+    }
 }
 
 /// State a resolver reports for the UI and the stats line.
@@ -265,25 +281,33 @@ fn fit_response(query: &Message, resp: Vec<u8>) -> Option<Vec<u8>> {
     let mut parsed = Message::from_vec(&resp).ok()?;
     parsed.authorities.clear();
     parsed.additionals.clear();
-    let mut wire = parsed.to_vec().ok()?;
+    let wire = parsed.to_vec().ok()?;
     if wire.len() <= limit {
         return Some(wire);
     }
     if query.edns.is_none() {
         let is_addr =
             |r: &hickory_proto::rr::Record| matches!(r.data, RData::A(_) | RData::AAAA(_));
-        let mut trimmed = parsed.clone();
-        while wire.len() > limit {
-            let n_addr = trimmed.answers.iter().filter(|r| is_addr(r)).count();
-            let last_addr = trimmed.answers.last().is_some_and(is_addr);
-            if n_addr == 0 || (last_addr && n_addr <= 1) {
-                break;
+        // Without its first address an answer is of no use, so nothing up to it is dropped.
+        if let Some(first) = parsed.answers.iter().position(is_addr) {
+            // The size grows with every record, so the most that fit is found by halving.
+            let mut trimmed = parsed.clone();
+            let (mut low, mut high) = (first + 1, parsed.answers.len());
+            let mut best = None;
+            while low <= high {
+                let kept = low + (high - low) / 2;
+                trimmed.answers = parsed.answers[..kept].to_vec();
+                let wire = trimmed.to_vec().ok()?;
+                if wire.len() <= limit {
+                    best = Some(wire);
+                    low = kept + 1;
+                } else {
+                    high = kept - 1;
+                }
             }
-            trimmed.answers.pop();
-            wire = trimmed.to_vec().ok()?;
-        }
-        if wire.len() <= limit && trimmed.answers.iter().any(is_addr) {
-            return Some(wire);
+            if best.is_some() {
+                return best;
+            }
         }
     }
     parsed.truncate().to_vec().ok()
@@ -298,6 +322,28 @@ const PRIVATE_SUFFIXES: &[&str] = &[
     "corp",
     "home",
     "intranet",
+];
+
+/// Names that routers and repeaters answer themselves, for their settings page. Many of them exist
+/// on the Internet too: asked there, the user would type the router's password on the page of
+/// somebody else's server.
+const ROUTER_NAMES: &[&str] = &[
+    // TP-Link, Mercusys
+    "tplinkwifi.net", "tplinklogin.net", "tplinkmodem.net", "tplinkap.net", "tplinkrepeater.net",
+    "tplinkextender.net", "tplinkdeco.net", "tplinkmifi.net", "tplinkplclogin.net", "tplogin.cn", "mwlogin.net",
+    "melogin.cn", "falogin.cn",
+    // Netgear
+    "routerlogin.net", "routerlogin.com", "mywifiext.net", "mywifiext.com", "orbilogin.net", "orbilogin.com",
+    // Asus
+    "router.asus.com", "repeater.asus.com", "asusrouter.com", "asusnetwork.net",
+    // AVM, Telekom, Vodafone
+    "fritz.box", "fritz.nas", "speedport.ip", "easy.box",
+    // Keenetic, common in Turkey
+    "my.keenetic.net",
+    // Linksys, D-Link, Tenda, Netis, Xiaomi, Edimax, Belkin, Zyxel
+    "linksyssmartwifi.com", "myrouter.info", "dlinkrouter.com", "dlinkap.com", "tendawifi.com",
+    "tendawifi.net", "netis.cc", "miwifi.com", "edimax.setup", "router.edimax",
+    "zyxelwifi.com", "hi.link",
 ];
 
 /// `true` when the dotted lowercase `labels` (reverse order, as in `.arpa`) denote private space.
@@ -343,9 +389,18 @@ fn private_v6_ptr(prefix: &str) -> bool {
         || first_two == "f"
 }
 
+/// A name that means something only in the user's own network: it must not leave it.
+pub(crate) fn local_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let under = |suffix: &str| name.strip_suffix(suffix).is_some_and(|r| r.is_empty() || r.ends_with('.'));
+    !name.contains('.') || PRIVATE_SUFFIXES.iter().chain(ROUTER_NAMES).any(|s| under(s))
+}
+
 /// Queries that must stay on the system resolver: not plain `QUERY`, names that only exist
-/// locally (single label, private suffixes, private reverse ranges) and AD service lookups.
-fn keep_local(query: &Message) -> bool {
+/// locally (single label, private suffixes, routers, private reverse ranges, names under the DNS
+/// `suffixes` of the user's networks) and AD service lookups. A site on the user's list is asked
+/// over Secure DNS, whatever suffix the network hands out.
+fn keep_local(query: &Message, suffixes: &[String], targets: &SuffixSet) -> bool {
     use hickory_proto::op::OpCode;
     use hickory_proto::rr::RecordType;
     if query.metadata.op_code != OpCode::Query {
@@ -354,13 +409,11 @@ fn keep_local(query: &Message) -> bool {
     query.queries.iter().any(|q| {
         let name = q.name().to_ascii().to_ascii_lowercase();
         let name = name.trim_end_matches('.');
-        if !name.contains('.') {
+        if local_name(name) {
             return true;
         }
-        let under = |suffix: &str| {
-            name == suffix || name.strip_suffix(suffix).is_some_and(|r| r.ends_with('.'))
-        };
-        if PRIVATE_SUFFIXES.iter().any(|s| under(s)) {
+        let inside = |s: &String| name.strip_suffix(s.as_str()).is_some_and(|r| r.is_empty() || r.ends_with('.'));
+        if suffixes.iter().any(inside) && !is_target(targets, name) {
             return true;
         }
         if q.query_type() == RecordType::PTR {
@@ -444,10 +497,46 @@ pub fn learn_targets(resp: &Message, targets: &SuffixSet, sink: &TargetIps) -> u
     added
 }
 
+/// A query that is not going to be answered over DoH. One for a site of the user's gets an error
+/// instead of the system resolver, unless Secure DNS has given up altogether.
+fn give_up(resolver: &dyn Resolver, targets: &SuffixSet, suffixes: &[String], packet: &[u8]) -> Action {
+    let query = parse_udp(packet)
+        .filter(|q| q.dport == 53 && q.payload.len() <= MAX_QUERY_PAYLOAD)
+        .and_then(|q| Message::from_vec(q.payload).ok())
+        .filter(|m| m.metadata.message_type == MessageType::Query);
+    match query {
+        Some(m) if !keep_local(&m, suffixes, targets) => refuse(resolver, targets, &m, packet),
+        _ => Action::PassOriginal,
+    }
+}
+
+fn refuse(resolver: &dyn Resolver, targets: &SuffixSet, query: &Message, packet: &[u8]) -> Action {
+    if !asks_for_target(query, targets) || resolver.status().breaker_open {
+        return Action::PassOriginal;
+    }
+    let mut answer = query.clone();
+    answer.metadata.message_type = MessageType::Response;
+    answer.metadata.response_code = hickory_proto::op::ResponseCode::ServFail;
+    answer.metadata.recursion_available = true;
+    answer
+        .to_vec()
+        .ok()
+        .and_then(|a| build_response_packet(packet, &a))
+        .map_or(Action::PassOriginal, Action::Respond)
+}
+
+fn asks_for_target(query: &Message, targets: &SuffixSet) -> bool {
+    query.queries.iter().any(|q| {
+        let name = q.name().to_ascii().to_ascii_lowercase();
+        is_target(targets, name.trim_end_matches('.'))
+    })
+}
+
 /// Handle one intercepted query packet: DoH-resolve it and build the inbound answer.
 pub fn handle_query(
     resolver: &dyn Resolver,
     targets: &SuffixSet,
+    suffixes: &[String],
     sink: &TargetIps,
     packet: &[u8],
 ) -> Action {
@@ -463,14 +552,23 @@ pub fn handle_query(
     if query.metadata.message_type != MessageType::Query || query.queries.is_empty() {
         return Action::PassOriginal;
     }
-    if keep_local(&query) {
+    if keep_local(&query, suffixes, targets) {
         return Action::PassOriginal;
     }
-    let Ok(answer) = resolver.resolve(q.payload) else {
-        return Action::PassOriginal;
+    let read = |answer: Result<Vec<u8>>| {
+        let answer = answer.ok()?;
+        Message::from_vec(&answer).ok().map(|parsed| (answer, parsed))
     };
-    let Ok(parsed) = Message::from_vec(&answer) else {
-        return Action::PassOriginal;
+    let mut found = read(resolver.resolve(q.payload));
+    let refused = |(_, m): &(Vec<u8>, Message)| {
+        use hickory_proto::op::ResponseCode::{Refused, ServFail};
+        matches!(m.metadata.response_code, ServFail | Refused)
+    };
+    if found.as_ref().is_none_or(refused) && asks_for_target(&query, targets) && !resolver.status().breaker_open {
+        found = read(resolver.resolve_elsewhere(q.payload)).or(found);
+    }
+    let Some((answer, parsed)) = found else {
+        return refuse(resolver, targets, &query, packet);
     };
     // NXDOMAIN may be a split-DNS / corporate name: let the system resolver have a go.
     if parsed.metadata.response_code == hickory_proto::op::ResponseCode::NXDomain {
@@ -483,6 +581,7 @@ pub fn handle_query(
 }
 
 struct Job {
+    at: Instant,
     addr: WINDIVERT_ADDRESS,
     data: Vec<u8>,
 }
@@ -531,6 +630,7 @@ struct Shared {
     stop: AtomicBool,
     resolver: Arc<dyn Resolver>,
     targets: RwLock<Arc<SuffixSet>>,
+    suffixes: crate::net::suffixes::Suffixes,
     sink: TargetIps,
     counters: Counters,
     log: Mutex<LogLimiter>,
@@ -594,12 +694,28 @@ impl Shared {
         }
         let targets = Arc::clone(&self.targets.read().unwrap_or_else(PoisonError::into_inner));
         let decision = catch_unwind(AssertUnwindSafe(|| {
-            handle_query(&*self.resolver, &targets, &self.sink, &job.data)
+            if job.at.elapsed() > MAX_AGE {
+                return give_up(&*self.resolver, &targets, &self.suffixes.get(), &job.data);
+            }
+            handle_query(&*self.resolver, &targets, &self.suffixes.get(), &self.sink, &job.data)
         }))
         .unwrap_or_else(|_| {
             self.warn("panic while handling a query", &"panic");
             Action::PassOriginal
         });
+        self.carry_out(decision, job);
+    }
+
+    /// The queue is full. This runs on the recv thread, so nothing is asked of the network.
+    fn turn_away(&self, job: &Job) {
+        let targets = Arc::clone(&self.targets.read().unwrap_or_else(PoisonError::into_inner));
+        let decision = catch_unwind(AssertUnwindSafe(|| {
+            give_up(&*self.resolver, &targets, &self.suffixes.get(), &job.data)
+        }));
+        self.carry_out(decision.unwrap_or(Action::PassOriginal), job);
+    }
+
+    fn carry_out(&self, decision: Action, job: &Job) {
         match decision {
             Action::PassOriginal => self.pass_original(job),
             Action::Respond(_) if self.stop.load(Ordering::Acquire) => self.pass_original(job),
@@ -654,6 +770,7 @@ impl DnsInterceptor {
             stop: AtomicBool::new(false),
             resolver,
             targets: RwLock::new(Arc::new(SuffixSet::new(&targets))),
+            suffixes: crate::net::suffixes::Suffixes::default(),
             sink,
             counters: Counters::default(),
             log: Mutex::new(LogLimiter::new()),
@@ -725,6 +842,10 @@ impl DnsInterceptor {
             provider: st.provider,
             readiness: st.readiness,
         }
+    }
+
+    pub fn prefer(&self, provider: &str, latency_ms: u64) -> bool {
+        self.shared.resolver.prefer(provider, latency_ms)
     }
 
     pub fn poll_resolver(&self) {
@@ -819,20 +940,18 @@ fn recv_loop(shared: &Arc<Shared>, queue: &JobQueue) {
         };
         shared.counters.seen.fetch_add(1, Ordering::Relaxed);
         let job = Job {
+            at: Instant::now(),
             addr,
             data: buf[..len].to_vec(),
         };
-        // While stopping, or when the packet is not a plain DNS query, or the queue is full:
-        // pass the original straight through.
+        // While stopping, or when the packet is not a plain DNS query: pass the original straight
+        // through.
         let stopping = shared.stop.load(Ordering::Acquire);
         let plain = parse_udp(&job.data).is_some_and(|p| p.payload.len() <= MAX_QUERY_PAYLOAD);
-        let back = if stopping || !plain {
-            Some(job)
-        } else {
-            queue.submit(job)
-        };
-        if let Some(job) = back {
+        if stopping || !plain {
             shared.pass_original(&job);
+        } else if let Some(job) = queue.submit(job) {
+            shared.turn_away(&job);
         }
     }
     tracing::debug!("dns recv loop exited");
@@ -1023,23 +1142,109 @@ mod tests {
         }
     }
 
+    use hickory_proto::op::ResponseCode;
+
+    /// The provider in use fails; another one may answer.
+    struct Failing {
+        elsewhere: Option<Vec<u8>>,
+        breaker_open: bool,
+    }
+    impl Resolver for Failing {
+        fn resolve(&self, _q: &[u8]) -> Result<Vec<u8>> {
+            anyhow::bail!("doh down")
+        }
+        fn resolve_elsewhere(&self, _q: &[u8]) -> Result<Vec<u8>> {
+            self.elsewhere.clone().context("nobody")
+        }
+        fn status(&self) -> ResolverStatus {
+            ResolverStatus { breaker_open: self.breaker_open, ..ResolverStatus::default() }
+        }
+    }
+
+    fn code_of(action: Action) -> Option<ResponseCode> {
+        match action {
+            Action::PassOriginal => None,
+            Action::Respond(p) => Some(Message::from_vec(parse_udp(&p).unwrap().payload).unwrap().metadata.response_code),
+        }
+    }
+
+    /// The system resolver may give a false address for a site on the list, and Windows keeps it.
+    #[test]
+    fn a_site_of_the_user_never_goes_to_the_system_resolver_for_one_failure() {
+        let ask = |name: &str, r: &Failing| {
+            let q = query_msg(name, Some(1232));
+            handle_query(r, &targets(), &[], &TargetIps::new(), &v4_query_packet(&q.to_vec().unwrap()))
+        };
+        let q = query_msg("discord.com.", Some(1232));
+        let good = response_for(&q, vec![a_rec("discord.com.", [1, 2, 3, 4], 300)]).to_vec().unwrap();
+        let nobody = Failing { elsewhere: None, breaker_open: false };
+        assert_eq!(code_of(ask("discord.com.", &nobody)), Some(ResponseCode::ServFail));
+        assert_eq!(ask("other.example.org.", &nobody), Action::PassOriginal);
+        let other = Failing { elsewhere: Some(good), breaker_open: false };
+        assert_eq!(code_of(ask("discord.com.", &other)), Some(ResponseCode::NoError));
+        assert_eq!(ask("other.example.org.", &other), Action::PassOriginal, "only for the user's sites");
+        // Secure DNS has given up altogether: the PC must not be without DNS.
+        let open = Failing { elsewhere: None, breaker_open: true };
+        assert_eq!(ask("discord.com.", &open), Action::PassOriginal);
+    }
+
+    /// The provider answers, but only to say that it will not.
+    #[test]
+    fn another_provider_is_asked_when_one_refuses() {
+        struct Refusing(Vec<u8>, Option<Vec<u8>>);
+        impl Resolver for Refusing {
+            fn resolve(&self, _q: &[u8]) -> Result<Vec<u8>> {
+                Ok(self.0.clone())
+            }
+            fn resolve_elsewhere(&self, _q: &[u8]) -> Result<Vec<u8>> {
+                self.1.clone().context("nobody")
+            }
+        }
+        let q = query_msg("discord.com.", None);
+        let mut no = response_for(&q, Vec::new());
+        no.metadata.response_code = ResponseCode::Refused;
+        let good = response_for(&q, vec![a_rec("discord.com.", [1, 2, 3, 4], 300)]).to_vec().unwrap();
+        let ask = |other| {
+            let r = Refusing(no.to_vec().unwrap(), other);
+            code_of(handle_query(&r, &targets(), &[], &TargetIps::new(), &v4_query_packet(&q.to_vec().unwrap())))
+        };
+        assert_eq!(ask(Some(good)), Some(ResponseCode::NoError));
+        assert_eq!(ask(None), Some(ResponseCode::Refused));
+    }
+
+    #[test]
+    fn a_query_that_waited_too_long_is_given_up() {
+        let late = |name: &str, r: &Failing| {
+            let q = query_msg(name, None).to_vec().unwrap();
+            give_up(r, &targets(), &["office.example".to_owned()], &v4_query_packet(&q))
+        };
+        let nobody = Failing { elsewhere: None, breaker_open: false };
+        assert_eq!(code_of(late("discord.com.", &nobody)), Some(ResponseCode::ServFail));
+        assert_eq!(late("other.example.org.", &nobody), Action::PassOriginal);
+        assert_eq!(late("printer.lan.", &nobody), Action::PassOriginal);
+        assert_eq!(late("discord.com.", &Failing { elsewhere: None, breaker_open: true }), Action::PassOriginal);
+        assert_eq!(give_up(&nobody, &targets(), &[], &v4_query_packet(b"not dns")), Action::PassOriginal);
+        assert_eq!(give_up(&nobody, &targets(), &[], &[]), Action::PassOriginal);
+    }
+
     #[test]
     fn doh_failure_passes_original() {
-        let q = query_msg("discord.com.", None).to_vec().unwrap();
+        let q = query_msg("other.example.org.", None).to_vec().unwrap();
         let pkt = v4_query_packet(&q);
-        let d = handle_query(&Mock(Err(())), &targets(), &TargetIps::new(), &pkt);
+        let d = handle_query(&Mock(Err(())), &targets(), &[], &TargetIps::new(), &pkt);
         assert_eq!(d, Action::PassOriginal);
         // Garbage answer from the resolver is also a pass-through.
         let d = handle_query(
             &Mock(Ok(vec![1, 2, 3])),
             &targets(),
+            &[],
             &TargetIps::new(),
             &pkt,
         );
         assert_eq!(d, Action::PassOriginal);
         // Non-DNS payload and wrong port.
         let bad = v4_query_packet(b"not dns");
-        let d = handle_query(&Mock(Ok(vec![])), &targets(), &TargetIps::new(), &bad);
+        let d = handle_query(&Mock(Ok(vec![])), &targets(), &[], &TargetIps::new(), &bad);
         assert_eq!(d, Action::PassOriginal);
     }
 
@@ -1049,7 +1254,7 @@ mod tests {
         let resp = response_for(&q, vec![a_rec("gateway.discord.com.", [1, 2, 3, 4], 300)]);
         let pkt = v4_query_packet(&q.to_vec().unwrap());
         let sink = TargetIps::new();
-        let d = handle_query(&Mock(Ok(resp.to_vec().unwrap())), &targets(), &sink, &pkt);
+        let d = handle_query(&Mock(Ok(resp.to_vec().unwrap())), &targets(), &[], &sink, &pkt);
         let Action::Respond(out) = d else {
             panic!("expected a response")
         };
@@ -1156,6 +1361,7 @@ mod tests {
         let (tx, rx) = sync_channel::<Job>(2);
         let q = JobQueue { tx };
         let mk = |n: u8| Job {
+            at: Instant::now(),
             addr: WINDIVERT_ADDRESS::default(),
             data: vec![n],
         };
@@ -1171,6 +1377,64 @@ mod tests {
         (0..n)
             .map(|i| a_rec("discord.com.", [1, 1, 1, i], 300))
             .collect()
+    }
+
+    /// The same answer, found the slow way: one record less at a time.
+    fn fit_one_by_one(query: &Message, resp: Vec<u8>) -> Option<Vec<u8>> {
+        let limit = size_limit(query);
+        if resp.len() <= limit {
+            return Some(resp);
+        }
+        let mut parsed = Message::from_vec(&resp).ok()?;
+        parsed.authorities.clear();
+        parsed.additionals.clear();
+        let mut wire = parsed.to_vec().ok()?;
+        if wire.len() <= limit {
+            return Some(wire);
+        }
+        if query.edns.is_none() {
+            let is_addr = |r: &Record| matches!(r.data, RData::A(_) | RData::AAAA(_));
+            let mut trimmed = parsed.clone();
+            while wire.len() > limit {
+                let addresses = trimmed.answers.iter().filter(|r| is_addr(r)).count();
+                let last = trimmed.answers.last().is_some_and(is_addr);
+                if addresses == 0 || (last && addresses <= 1) {
+                    break;
+                }
+                trimmed.answers.pop();
+                wire = trimmed.to_vec().ok()?;
+            }
+            if wire.len() <= limit && trimmed.answers.iter().any(is_addr) {
+                return Some(wire);
+            }
+        }
+        parsed.truncate().to_vec().ok()
+    }
+
+    #[test]
+    fn the_search_drops_the_same_records_as_one_at_a_time() {
+        use hickory_proto::rr::rdata::TXT;
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..600 {
+            let q = query_msg("discord.com.", (round % 5 == 0).then_some(700));
+            // Mixed answers: how many of them are addresses differs from round to round.
+            let share = rng.next() % 4;
+            let records: Vec<Record> = (0..rng.next() % 90)
+                .map(|i| {
+                    if rng.next() % 3 < share {
+                        a_rec("discord.com.", [1, 1, 1, i as u8], 300)
+                    } else if rng.next().is_multiple_of(2) {
+                        cname_rec("discord.com.", &format!("edge-{i}.discord.com."))
+                    } else {
+                        let text = "x".repeat((rng.next() % 200) as usize);
+                        let data = TXT::try_new([text.into_bytes()].into_iter()).unwrap();
+                        Record::from_rdata(name("discord.com."), 60, RData::TXT(data))
+                    }
+                })
+                .collect();
+            let big = response_for(&q, records).to_vec().unwrap();
+            assert_eq!(fit_response(&q, big.clone()), fit_one_by_one(&q, big), "round {round}");
+        }
     }
 
     #[test]
@@ -1244,7 +1508,7 @@ mod tests {
             }
             let _ = parse_udp(&data);
             let _ = build_response_packet(&data, &data);
-            let _ = handle_query(&Mock(Ok(data.clone())), &targets(), &sink, &data);
+            let _ = handle_query(&Mock(Ok(data.clone())), &targets(), &[], &sink, &data);
             if let Ok(m) = Message::from_vec(&data) {
                 let _ = learn_targets(&m, &targets(), &sink);
                 let _ = fit_response(&m, data.clone());
@@ -1292,7 +1556,7 @@ mod tests {
             ("_kerberos._udp.example.com.", RecordType::SRV),
         ];
         for (n, t) in local {
-            assert!(keep_local(&typed_query(n, t)), "{n} should stay local");
+            assert!(keep_local(&typed_query(n, t), &[], &targets()), "{n} should stay local");
         }
         let remote = [
             ("discord.com.", RecordType::A),
@@ -1305,11 +1569,24 @@ mod tests {
             ("_ldap._tcp.example.com.", RecordType::A),
         ];
         for (n, t) in remote {
-            assert!(!keep_local(&typed_query(n, t)), "{n} should go to DoH");
+            assert!(!keep_local(&typed_query(n, t), &[], &targets()), "{n} should go to DoH");
         }
         let mut update = typed_query("discord.com.", RecordType::A);
         update.metadata.op_code = hickory_proto::op::OpCode::Update;
-        assert!(keep_local(&update));
+        assert!(keep_local(&update, &[], &targets()));
+    }
+
+    #[test]
+    fn router_pages_and_the_networks_own_names_stay_local() {
+        let suffixes = ["corp.example.com".to_owned(), "discord.com".to_owned()];
+        let local = |n: &str| keep_local(&typed_query(n, RecordType::A), &suffixes, &targets());
+        for n in ["tplinkwifi.net.", "www.routerlogin.net.", "fritz.box.", "Router.Asus.com.", "corp.example.com.", "wiki.corp.example.com."] {
+            assert!(local(n), "{n}");
+        }
+        // The network must not decide about a site on the user's list, or about its neighbours.
+        for n in ["discord.com.", "gateway.discord.com.", "example.com.", "mycorp.example.com.", "asus.com.", "nottplinkwifi.net."] {
+            assert!(!local(n), "{n}");
+        }
     }
 
     #[test]
@@ -1321,7 +1598,7 @@ mod tests {
             }
         }
         let q = typed_query("nas.lan.", RecordType::A).to_vec().unwrap();
-        let d = handle_query(&Boom, &targets(), &TargetIps::new(), &v4_query_packet(&q));
+        let d = handle_query(&Boom, &targets(), &[], &TargetIps::new(), &v4_query_packet(&q));
         assert_eq!(d, Action::PassOriginal);
     }
 
@@ -1334,6 +1611,7 @@ mod tests {
         let d = handle_query(
             &Mock(Ok(r.to_vec().unwrap())),
             &targets(),
+            &[],
             &TargetIps::new(),
             &pkt,
         );

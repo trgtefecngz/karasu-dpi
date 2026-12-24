@@ -1,0 +1,54 @@
+# The installer's description of Karasu DPI. It puts the app into Program Files\Karasu\<name> and
+# removes only what is named here, so every file the app writes has to be listed. The tests hold
+# this file against the app and against the version in Cargo.toml.
+#
+# In names, `#` stands for one digit and `{n}` for one or more. Folders are below ProgramData
+# (old-program: below Program Files).
+
+id = "karasu-dpi"
+name = "Karasu DPI"
+publisher = "Karasu"
+version = "26.12.3"
+exe = "karasu-dpi.exe"
+# Locked for as long as the app runs.
+lock = "KarasuDPI/instance/tray.lock"
+open-when-done = true
+
+[[data]]
+folder = "KarasuDPI"
+# report-code.tmp: left by trial builds of 26.12.3.
+files = [
+    "cache.toml", "cache.toml.tmp", "config.toml.tmp", "config.unreadable.toml.tmp",
+    "report-code.tmp", "report-code.txt.tmp",
+]
+settings = ["config.toml", "config.unreadable.toml", "report-code.txt"]
+
+[[data]]
+folder = "KarasuDPI/bin"
+files = ["autostart.xml"]
+loaded = [
+    "WinDivert.dll", "WinDivert.dll.old-{n}", "WinDivert.dll.{n}.tmp",
+    "WinDivert64.sys", "WinDivert64.sys.old-{n}", "WinDivert64.sys.{n}.tmp",
+]
+
+[[data]]
+folder = "KarasuDPI/logs"
+files = ["karasu-dpi.log.####-##-##"]
+
+[[data]]
+folder = "KarasuDPI/reports"
+files = ["karasu-diag-########-######.txt", "karasu-diag-########-######-{n}.txt"]
+
+[[data]]
+folder = "KarasuDPI/instance"
+files = ["tray.lock", "show-{n}"]
+
+# The copy that "Start with Windows" made before 26.12.3.
+[[old-program]]
+folder = "KarasuDPI"
+files = ["karasu-dpi.exe", "karasu-dpi.exe.new"]
+
+[autostart]
+task = "Karasu DPI"
+arguments = "--autostart"
+old-exe = "KarasuDPI/karasu-dpi.exe"

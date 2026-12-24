@@ -2,6 +2,10 @@
 // provider, and writes res/measured.txt (Auto tries the likeliest method first). Give it the folder
 // with ALL reports: the file is written anew each time.
 //   node scripts/read-reports.mjs <folder> [--dry]
+// PCs are counted, not reports: a newer report of the same PC takes the place of what it measured
+// before. Reports carry a code that is the same for one PC. For older ones the folder may hold a
+// devices.json that names the PC: { "<file name or report code>": "<any name>" }. A report of an
+// unknown PC is not counted. Neither codes nor names are written to res/measured.txt.
 // Reports before 0.2.0 are left out: they do not tell a blocked address from a blocked name.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,13 +14,17 @@ const [dir, dry] = process.argv.slice(2);
 if (!dir) throw new Error('usage: node scripts/read-reports.mjs <folder with reports> [--dry]');
 const METHODS = ['split-sni', 'disorder', 'fake-ttl-split', 'fake-ttl', 'fake-bad-sum', 'split1'];
 const UNREACHABLE = ['DnsFail', 'NoConnect'];
+const named = path.join(dir, 'devices.json');
+const devices = new Map(Object.entries(fs.existsSync(named) ? JSON.parse(fs.readFileSync(named, 'utf8')) : {}));
 
-// One report: the provider, and per row of the matrix what each host answered.
+// One report: when and where it was made, and per row of the matrix what each host answered.
 function read(text) {
   const version = /^App version: (\d+)\.(\d+)/m.exec(text);
   if (!version || (version[1] === '0' && Number(version[2]) < 2)) return 'older than 0.2.0, or not a report';
   const isp = /^Known ISP: +(\w+)/m.exec(text)?.[1];
   if (!isp || isp === 'none') return 'no provider';
+  const created = /^Created: (\d{8}-\d{6})/m.exec(text)?.[1];
+  if (!created) return 'no date';
   const matrix = /== \d+\. Strategy matrix ==\r?\n([\s\S]*?)(?=\r?\n== \d+\. )/.exec(text)?.[1];
   if (!matrix) return 'no matrix';
   const rows = new Map();
@@ -33,21 +41,32 @@ function read(text) {
   }
   const base = rows.get('baseline (paused)');
   if (!base?.complete || !base.usable) return 'no usable baseline';
-  return { isp, rows, base };
+  // Only the header counts: the log further down could hold anything.
+  const code = /^Report code: ([0-9A-Z]{4}-[0-9A-Z]{4})\s*$/m.exec(text.split(/^== /m)[0])?.[1];
+  return { isp, created, rows, base, code };
 }
 
-const counts = new Map();
+const reports = [];
 const seen = new Set();
 for (const name of fs.readdirSync(dir).filter((f) => f.endsWith('.txt')).sort()) {
   const text = fs.readFileSync(path.join(dir, name), 'utf8');
   const r = seen.has(text) ? 'a copy' : read(text);
   seen.add(text);
   if (typeof r === 'string') { console.log(`${name}: left out (${r})`); continue; }
+  const pc = devices.get(r.code) ?? devices.get(name) ?? r.code;
+  if (!pc) { console.log(`${name}: left out (unknown PC: no report code, and not in devices.json)`); continue; }
+  reports.push({ name, pc, ...r });
+}
+
+// Provider, site and method -> PC -> [opened, tried]. Oldest first, so the newest stays.
+const results = new Map();
+reports.sort((a, b) => (a.created < b.created ? -1 : a.created > b.created ? 1 : 0));
+for (const r of reports) {
   const ok = (a) => a?.every((x) => x === 'Ok');
   const blocked = [...r.base.hosts].filter(([, a]) => !ok(a) && !UNREACHABLE.includes(a[0])).map(([h]) => h);
   const open = [...r.base.hosts].filter(([, a]) => ok(a)).map(([h]) => h);
-  console.log(`${name}: ${r.isp}, ${blocked.length} blocked hosts`);
-  const measuredInReport = new Set();
+  console.log(`${r.name}: ${r.isp}, ${blocked.length} blocked hosts`);
+  const here = new Map();
   for (const method of METHODS) {
     const row = r.rows.get(method);
     if (!row?.complete || [...r.base.hosts.keys()].some((h) => !row.hosts.has(h))) continue;
@@ -55,20 +74,24 @@ for (const name of fs.readdirSync(dir).filter((f) => f.endsWith('.txt')).sort())
     for (const host of blocked) {
       // Own sites have no names in a report; they count together.
       const key = `${r.isp} ${host.startsWith('own site') ? 'own' : host} ${method}`;
-      const c = counts.get(key) ?? [0, 0, 0];
-      counts.set(key, [
-        c[0] + (harmless && ok(row.hosts.get(host)) ? 1 : 0),
-        c[1] + 1,
-        c[2] + (measuredInReport.has(key) ? 0 : 1),
-      ]);
-      measuredInReport.add(key);
+      const [o, t] = here.get(key) ?? [0, 0];
+      here.set(key, [o + (harmless && ok(row.hosts.get(host)) ? 1 : 0), t + 1]);
     }
   }
+  for (const [key, count] of here) {
+    if (!results.has(key)) results.set(key, new Map());
+    results.get(key).set(r.pc, count);
+  }
 }
-const lines = [...counts].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, [o, t, r]]) => `${k} ${o} ${t} ${r}`);
-console.log(`${lines.length} lines${lines.length ? `\n${lines.join('\n')}` : ''}`);
+const sum = (pcs, i) => [...pcs.values()].reduce((n, c) => n + c[i], 0);
+const lines = [...results].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, pcs]) => `${k} ${sum(pcs, 0)} ${sum(pcs, 1)} ${pcs.size}`);
+console.log(`${new Set(reports.map((r) => r.pc)).size} PCs, ${lines.length} lines${lines.length ? `\n${lines.join('\n')}` : ''}`);
 if (dry !== '--dry') {
   const file = path.resolve(import.meta.dirname, '../res/measured.txt');
-  const head = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l.startsWith('#'));
+  const head = [
+    '# What testers\' diagnostics reports measured: provider, site, method, opened, tried, PCs.',
+    '# Written by scripts/read-reports.mjs. One PC counts once, with its newest report. With too few',
+    '# PCs the app starts with the guesses in src/net/isp.rs.',
+  ];
   fs.writeFileSync(file, [...head, ...lines].join('\n') + '\n');
 }

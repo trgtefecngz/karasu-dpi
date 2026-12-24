@@ -1,9 +1,9 @@
 //! Every sentence the panel shows, as pure functions of the [`View`].
 
 use super::control::{Note, Phase, ProfileNews, View};
-use crate::auto::monitor::{DnsActivity, PacketActivity, State};
+use crate::auto::monitor::{DnsActivity, PacketActivity, State, ENGINE_IN_THE_WAY};
 use crate::auto::select::{SiteResult, SiteState};
-use crate::config::{DnsChoice, IspChoice, Mode, StrategyChoice};
+use crate::config::{DnsChoice, IspChoice, Mode, StrategyChoice, Trouble};
 use crate::engine::StrategyId;
 use crate::net::isp::KnownIsp;
 use crate::net::netid::LinkKind;
@@ -162,8 +162,31 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// In the title row while changes wait for "Apply", or while they are applied.
+pub fn waiting(v: &View) -> String {
+    match v.waiting.count() {
+        _ if v.applying => "Applying…".to_owned(),
+        0 => String::new(),
+        n => plural(n, "change", "changes"),
+    }
+}
+
 /// Everything the panel and the tray say about the connection.
 pub fn face(v: &View) -> Face {
+    let v = &*v.running();
+    let applying = matches!(v.phase, Phase::On(State::Starting | State::Searching) | Phase::Stopping { restart: true });
+    if v.applying && applying {
+        // One word from the end of the old connection to the new one, not three in two seconds.
+        return Face {
+            title: "Reconnecting…",
+            subtitle: "Applying your changes…".to_owned(),
+            ..connection(v)
+        };
+    }
+    connection(v)
+}
+
+fn connection(v: &View) -> Face {
     let profile = &v.active_profile;
     let busy = |title, subtitle: &str, status: String| Face {
         tone: Tone::Busy,
@@ -301,6 +324,14 @@ pub fn face(v: &View) -> Face {
                 format!("Detecting network · {profile}…"),
             )
         },
+        State::Waiting => Face {
+            tone: Tone::Warning,
+            ..busy(
+                "Waiting for the Internet…",
+                "Goes on by itself if the Internet is back soon.",
+                "No Internet connection".to_owned(),
+            )
+        },
         State::Active | State::NotBlocked if nothing => on(
             Tone::Warning,
             "Connected",
@@ -337,6 +368,13 @@ pub fn face(v: &View) -> Face {
                 Jump::None,
             )
         }
+        State::NoneWorks if v.runtime.names_dead => on(
+            Tone::Warning,
+            "Not getting through",
+            "The Internet answers, but no secure page opens. Check the date and time of this PC.".to_owned(),
+            "Wrong clock, or DNS is down".to_owned(),
+            Jump::Test,
+        ),
         State::NoneWorks => {
             let unreachable = !v.results.is_empty() && v.results.iter().all(|r| r.state == SiteState::Unjudged);
             on(
@@ -352,10 +390,25 @@ pub fn face(v: &View) -> Face {
                     "This method does not open your blocked sites. Try Auto."
                 }
                 .to_owned(),
-                format!("{} / {} sites reachable{dns}", t.open, t.total),
+                if t.total == 0 {
+                    format!("No site to check{dns}")
+                } else {
+                    format!("{} / {} sites reachable{dns}", t.open, t.total)
+                },
                 Jump::Test,
             )
         }
+        State::Failed(m) if m == ENGINE_IN_THE_WAY => Face {
+            tone: Tone::Error,
+            title: "Connection failed",
+            subtitle: "Another program is in the way, such as a VPN or an antivirus.".to_owned(),
+            status: "It tries again by itself".to_owned(),
+            jump: Jump::Test,
+            action: Action::Retry,
+            action_text: "Retry Connect",
+            primary: true,
+            calm: false,
+        },
         State::Failed(m) => Face {
             tone: Tone::Error,
             title: "Connection failed",
@@ -374,14 +427,24 @@ pub fn face(v: &View) -> Face {
     }
 }
 
+/// About a choice that is not in use yet.
+pub const WAITS: &str = "Waits for Apply";
+
+/// What Auto does, and who learns what by it.
+pub const DNS_AUTO: &str = "Auto compares Cloudflare, Google and Quad9 in the background. For that, all three see the names of your enabled sites.";
+
 /// The Secure DNS choice in one line, with its state.
 pub fn dns_state(v: &View) -> (String, Tone) {
     let chosen = dns_name(&v.network.dns);
+    if v.waiting.dns {
+        return (WAITS.to_owned(), Tone::Off);
+    }
     match v.runtime.dns {
         DnsActivity::Off => ("Off · System DNS".to_owned(), Tone::Off),
         DnsActivity::Inactive if v.network.dns == DnsChoice::Off => ("Off · System DNS".to_owned(), Tone::Off),
         DnsActivity::Inactive => ("Starts when connected".to_owned(), Tone::Off),
         DnsActivity::Starting => ("Starting…".to_owned(), Tone::Busy),
+        DnsActivity::Ready { .. } if v.runtime.dns_quiet => ("Ready · No lookups seen".to_owned(), Tone::Warning),
         DnsActivity::Ready { provider, latency_ms } => {
             let name = provider_name(provider);
             let via = if name == chosen { String::new() } else { format!("{name} · ") };
@@ -398,6 +461,9 @@ pub fn dns_state(v: &View) -> (String, Tone) {
 /// What the chosen method does now: for the small field, and for the Network page.
 pub fn method_state(v: &View) -> (String, String, Tone) {
     let auto = v.network.strategy == StrategyChoice::Auto;
+    if v.waiting.method {
+        return (WAITS.to_owned(), WAITS.to_owned(), Tone::Off);
+    }
     match (v.runtime.packets, &v.phase) {
         (PacketActivity::Dpi(s), Phase::On(State::Active)) if auto => (
             format!("Active: {}", strategy_name(s)),
@@ -498,12 +564,18 @@ pub fn note(n: &Note) -> String {
         Note::AutostartFailed => {
             "Start with Windows could not be changed. See the logs.".to_owned()
         }
+        Note::NotInstalled => "Install Karasu DPI first to start it with Windows.".to_owned(),
         Note::NotSaved => "This choice could not be saved for next time.".to_owned(),
+        Note::Settings(Trouble::Damaged) => "Your settings file was damaged. A copy was kept.".to_owned(),
+        Note::Settings(Trouble::Partly) => "Some settings were unreadable. A copy was kept.".to_owned(),
+        Note::Settings(Trouble::Empty) => "Your settings file was empty. Defaults are in use.".to_owned(),
+        Note::Settings(Trouble::Unread) => "Your settings are locked. Restart the app; nothing is saved now.".to_owned(),
         Note::InvalidDns => "Enter a valid HTTPS DNS endpoint.".to_owned(),
         Note::Discovered(0) => "No new addresses found.".to_owned(),
         Note::Discovered(1) => "1 address found for review.".to_owned(),
         Note::Discovered(n) => format!("{n} addresses found for review."),
         Note::ProfileRefused(why) => (*why).to_owned(),
+        Note::Applied(n) => format!("{} applied. Connected again.", plural(*n, "change", "changes")),
         Note::Profile(news, name) => match news {
             ProfileNews::Used => format!("Profile: {name}"),
             ProfileNews::Detected => format!("Network recognised. Profile: {name}"),
@@ -518,14 +590,16 @@ pub fn note(n: &Note) -> String {
 
 pub fn note_tone(n: &Note) -> Tone {
     match n {
-        Note::TestDone | Note::ReportSaved => Tone::Good,
+        Note::TestDone | Note::ReportSaved | Note::Applied(_) => Tone::Good,
         Note::Profile(ProfileNews::Used | ProfileNews::Detected, _) => Tone::Busy,
         Note::Profile(ProfileNews::Deleted, _) => Tone::Error,
         Note::Profile(..) => Tone::Good,
         Note::Discovered(0) | Note::TestCancelled | Note::ReportCancelled => Tone::Off,
         Note::Discovered(_) => Tone::Busy,
-        Note::InvalidDns | Note::ProfileRefused(_) | Note::DiscoverFailed => Tone::Warning,
-        Note::NotSaved | Note::ReportFailed(_) | Note::AutostartFailed => Tone::Error,
+        Note::InvalidDns | Note::ProfileRefused(_) | Note::DiscoverFailed | Note::NotInstalled => {
+            Tone::Warning
+        }
+        Note::NotSaved | Note::Settings(_) | Note::ReportFailed(_) | Note::AutostartFailed => Tone::Error,
     }
 }
 
@@ -564,6 +638,9 @@ fn short_failure(message: &str) -> String {
 
 /// A failure of the engine in plain words, with the code for a bug report.
 pub fn explain_failure(message: &str) -> String {
+    if message == ENGINE_IN_THE_WAY {
+        return "The Internet works only while Karasu DPI is off. A VPN, an antivirus or another DPI tool may be in the way. It tries again by itself.".to_owned();
+    }
     let Some(code) = win32_code(message) else {
         return "Something went wrong. The logs have the details.".to_owned();
     };
@@ -583,10 +660,10 @@ pub fn explain_failure(message: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn view(phase: Phase) -> View {
+    pub(in crate::app) fn view(phase: Phase) -> View {
         View {
             phase,
             network: crate::config::Config::default().network_settings(),
@@ -596,6 +673,7 @@ mod tests {
             results: Vec::new(),
             discovering: None,
             autostart: false,
+            autostart_taken: 0,
             strategy: None,
             runtime: crate::auto::monitor::RuntimeStatus::default(),
             comparison: None,
@@ -607,7 +685,40 @@ mod tests {
             auto_profile: false,
             link: None,
             custom_dns: None,
+            waiting: crate::app::control::Waiting::default(),
+            used: None,
+            applying: false,
         }
+    }
+
+    #[test]
+    fn a_choice_that_waits_is_not_said_to_be_in_use() {
+        let mut v = view(Phase::On(State::Active));
+        v.runtime.packets = PacketActivity::Dpi(StrategyId::Disorder);
+        v.runtime.dns = DnsActivity::Ready { provider: "cloudflare", latency_ms: 14 };
+        assert_eq!(waiting(&v), "");
+        let before = face(&v);
+        v.used = Some((v.network.clone(), v.sites.clone()));
+        v.network.strategy = StrategyChoice::Manual(StrategyId::Split1);
+        v.network.dns = DnsChoice::Off;
+        v.network.mode = Mode::General;
+        v.sites[0].set_enabled(false);
+        v.waiting.method = true;
+        assert_eq!(waiting(&v), "1 change");
+        (v.waiting.dns, v.waiting.mode) = (true, true);
+        v.waiting.sites = vec![v.sites[0].id()];
+        assert_eq!(waiting(&v), "4 changes");
+        let f = face(&v);
+        assert_eq!((f.title, &f.subtitle, &f.status), (before.title, &before.subtitle, &before.status));
+        assert_eq!(method_state(&v).0, WAITS);
+        assert_eq!(dns_state(&v).0, WAITS);
+        // From the end of the old connection to the new one it is one thing.
+        v.applying = true;
+        for phase in [Phase::Stopping { restart: true }, Phase::On(State::Starting), Phase::On(State::Searching)] {
+            v.phase = phase;
+            assert_eq!((face(&v).title, waiting(&v).as_str()), ("Reconnecting…", "Applying…"));
+        }
+        assert_eq!(note(&Note::Applied(1)), "1 change applied. Connected again.");
     }
 
     #[test]
@@ -654,6 +765,10 @@ mod tests {
             v.network.mode = Mode::General;
             assert_eq!(face(&v).jump, Jump::None);
         }
+        let mut v = view(Phase::On(State::NoneWorks));
+        v.sites.clear();
+        v.network.mode = Mode::General;
+        assert_eq!(face(&v).status, "No site to check");
     }
 
     fn result(name: &str, state: SiteState) -> SiteResult {
@@ -750,6 +865,7 @@ mod tests {
             (Phase::On(State::Starting), "Connecting…", Tone::Busy, Action::Disconnect),
             (Phase::On(State::Searching), "Connecting…", Tone::Busy, Action::Disconnect),
             (Phase::On(State::Reconnecting), "Reconnecting…", Tone::Warning, Action::Disconnect),
+            (Phase::On(State::Waiting), "Waiting for the Internet…", Tone::Warning, Action::Disconnect),
             (Phase::On(State::Active), "Connected", Tone::Good, Action::Disconnect),
             (Phase::On(State::NoneWorks), "Not getting through", Tone::Warning, Action::Disconnect),
             (Phase::On(State::Failed("win32 error 1275".into())), "Connection failed", Tone::Error, Action::Retry),

@@ -1,5 +1,5 @@
 // The four pages of the large panel.
-import { Avatar, Dot, Dropdown, Field, Glide, Hint, Icon, Icons, Kf, Label, Link, Look, MenuKind, Pager, Press, Scroll, Segmented, SignButton, Switch, Tag, TextButton, Tone } from "theme.slint";
+import { Avatar, Dot, Dropdown, Field, Glide, Hint, Icon, Icons, Kf, Label, Link, Look, MenuKind, Pager, Press, Scroll, Segmented, SignButton, Switch, Tag, TextButton, Tone, WaitDot } from "theme.slint";
 import { Action, AddressRow, App, Cell, SiteRow, StageCard, TestRow } from "app.slint";
 
 component Card inherits Rectangle {
@@ -54,6 +54,7 @@ component Setting inherits Card {
     in property <string> detail;
     in property <bool> dotted;
     in property <Tone> tone;
+    in property <bool> waiting;
     height: 56px;
     HorizontalLayout {
         padding-left: 12px;
@@ -63,7 +64,12 @@ component Setting inherits Card {
             horizontal-stretch: 1;
             alignment: center;
             spacing: 1px;
-            Label { text: root.title; font-weight: 500; }
+            HorizontalLayout {
+                spacing: 6px;
+                Label { text: root.title; font-weight: 500; }
+                if root.waiting : VerticalLayout { alignment: center; WaitDot { } }
+                Rectangle { horizontal-stretch: 1; }
+            }
             HorizontalLayout {
                 spacing: 6px;
                 if root.dotted : VerticalLayout {
@@ -107,7 +113,12 @@ component SiteLine inherits Press {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
-                Label { text: root.item.title; font-weight: 600; color: root.item.on ? Kf.text : Kf.text-2; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    Label { text: root.item.title; font-weight: 600; color: root.item.on ? Kf.text : Kf.text-2; }
+                    if root.item.waiting : VerticalLayout { alignment: center; WaitDot { } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
                 if root.item.review > 0 : Hint { text: root.item.review + " to review"; color: Kf.brand; }
             }
         }
@@ -131,11 +142,13 @@ component SiteLine inherits Press {
                 alignment: end;
                 if !App.removing : Switch {
                     on: root.item.on;
+                    enabled: App.can-change;
                     label: root.item.title;
                     clicked => { App.switch-site(root.item.index, !root.item.on); }
                 }
                 if App.removing : SignButton {
                     size: 24px;
+                    enabled: App.can-change;
                     label: "Remove " + root.item.title;
                     clicked => { App.remove-site(root.item.index); }
                 }
@@ -163,6 +176,7 @@ component SitesPage inherits VerticalLayout {
             alignment: center;
             SignButton {
                 add: true;
+                enabled: App.can-change;
                 label: "Add a site";
                 clicked => {
                     App.removing = false;
@@ -175,6 +189,7 @@ component SitesPage inherits VerticalLayout {
             alignment: center;
             SignButton {
                 active: App.removing;
+                enabled: App.can-change;
                 label: App.removing ? "Finish removing" : "Remove sites";
                 clicked => {
                     App.adding = false;
@@ -214,7 +229,7 @@ component SitesPage inherits VerticalLayout {
                     clicked => { App.adding = false; }
                 }
                 TextButton {
-                    enabled: App.adding;
+                    enabled: App.adding && App.can-change;
                     text: "Add site";
                     look: Look.primary;
                     clicked => { root.submit(); }
@@ -222,10 +237,12 @@ component SitesPage inherits VerticalLayout {
             }
         }
     }
-    query := Field {
+    Field {
         search: true;
+        // The page is made anew after a look at a site; the box must show what the list goes by.
+        text <=> App.search-text;
         placeholder: "Search brand, application or domain…";
-        edited => { App.search(self.text); }
+        edited => { App.search(); }
     }
     Card {
         height: 30px + 6 * 46px + 1px;
@@ -273,12 +290,8 @@ component SitesPage inherits VerticalLayout {
                         TextButton {
                             text: "Add it as a new site";
                             look: Look.brand;
-                            clicked => {
-                                if (App.add-site("", query.text)) {
-                                    query.text = "";
-                                    App.search("");
-                                }
-                            }
+                            enabled: App.can-change;
+                            clicked => { App.add-site("", App.search-text); }
                         }
                     }
                 }
@@ -387,7 +400,8 @@ component AddressCell inherits Rectangle {
             alignment: center;
             toggle := Switch {
                 visible: !App.address-edit;
-                opacity: root.near ? 1 : 0;
+                enabled: App.can-change;
+                opacity: !root.near ? 0 : App.can-change ? 1 : 0.5;
                 on: root.item.on;
                 label: root.item.host + ", " + root.item.kind;
                 clicked => { App.switch-address(root.item.host, !root.item.on); }
@@ -429,6 +443,7 @@ component SitePage inherits VerticalLayout {
             alignment: center;
             Switch {
                 on: App.site.on;
+                enabled: App.can-change;
                 label: App.site.title;
                 clicked => { App.switch-site(App.site.index, !App.site.on); }
             }
@@ -447,7 +462,7 @@ component SitePage inherits VerticalLayout {
                 label: "Add or delete addresses";
                 has-icon: true;
                 icon: Icons.edit;
-                enabled: !App.address-edit;
+                enabled: !App.address-edit && App.can-change;
                 clicked => {
                     App.address-edit = true;
                     host.take-focus();
@@ -507,7 +522,7 @@ component SitePage inherits VerticalLayout {
                 }
                 VerticalLayout {
                     alignment: center;
-                    Link { text: "Approve all"; clicked => { App.approve-all(); } }
+                    Link { text: "Approve all"; enabled: App.can-change; clicked => { App.approve-all(); } }
                 }
             }
             for c in App.candidates : Rectangle {
@@ -518,11 +533,11 @@ component SitePage inherits VerticalLayout {
                     Label { text: c; font-size: 12.5px; font-family: Kf.mono; horizontal-stretch: 1; }
                     VerticalLayout {
                         alignment: center;
-                        SignButton { add: true; size: 24px; label: "Approve " + c; clicked => { App.approve(c); } }
+                        SignButton { add: true; size: 24px; enabled: App.can-change; label: "Approve " + c; clicked => { App.approve(c); } }
                     }
                     VerticalLayout {
                         alignment: center;
-                        SignButton { size: 24px; label: "Dismiss " + c; clicked => { App.dismiss(c); } }
+                        SignButton { size: 24px; enabled: App.can-change; label: "Dismiss " + c; clicked => { App.dismiss(c); } }
                     }
                 }
             }
@@ -630,30 +645,33 @@ component NetworkPage inherits VerticalLayout {
                             name := Field {
                                 horizontal-stretch: 1;
                                 placeholder: "New or changed name…";
-                                accepted => { App.create-profile(self.text); self.text = ""; }
+                                accepted => {
+                                    if (App.can-change) { App.create-profile(self.text); self.text = ""; }
+                                }
                             }
                             SignButton {
                                 add: true;
                                 size: 32px;
+                                enabled: App.can-change;
                                 label: "Create a profile with the current settings";
                                 clicked => { App.create-profile(name.text); name.text = ""; }
                             }
                             TextButton {
                                 height: 32px;
                                 text: "Rename";
-                                enabled: !App.profile-fixed;
+                                enabled: !App.profile-fixed && App.can-change;
                                 clicked => { App.rename-profile(name.text); name.text = ""; }
                             }
                             TextButton {
                                 height: 32px;
                                 text: "Save";
                                 look: Look.primary;
-                                enabled: App.profile-changed;
+                                enabled: App.profile-changed && App.can-change;
                                 clicked => { App.save-profile(); }
                             }
                             SignButton {
                                 size: 32px;
-                                enabled: !App.profile-fixed;
+                                enabled: !App.profile-fixed && App.can-change;
                                 label: "Delete this profile";
                                 clicked => { App.delete-profile(); }
                             }
@@ -668,6 +686,7 @@ component NetworkPage inherits VerticalLayout {
                                 alignment: center;
                                 Switch {
                                     on: App.auto-profile;
+                                    enabled: App.can-change;
                                     label: "Follow the network";
                                     clicked => { App.set-auto-profile(!App.auto-profile); }
                                 }
@@ -675,7 +694,13 @@ component NetworkPage inherits VerticalLayout {
                         }
                         HorizontalLayout {
                             height: 32px;
-                            Hint { horizontal-stretch: 1; text: "Internet provider"; }
+                            HorizontalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 6px;
+                                Hint { text: "Internet provider"; }
+                                if App.waiting-for.isp : VerticalLayout { alignment: center; WaitDot { } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
                             Dropdown {
                                 kind: MenuKind.isp;
                                 owner: 5;
@@ -693,6 +718,7 @@ component NetworkPage inherits VerticalLayout {
     }
     Setting {
         title: "Bypass mode";
+        waiting: App.waiting-for.mode;
         detail: App.general ? "Every site. Some VPNs stop working." : "Only the sites under My Sites";
         Segmented {
             options: ["Targeted", "General"];
@@ -703,6 +729,7 @@ component NetworkPage inherits VerticalLayout {
     }
     Setting {
         title: "DPI method";
+        waiting: App.waiting-for.method;
         detail: App.method-note;
         HorizontalLayout {
             spacing: 4px;
@@ -730,6 +757,7 @@ component NetworkPage inherits VerticalLayout {
                 border-width: 0px;
                 background: transparent;
                 title: "Secure DNS";
+                waiting: App.waiting-for.dns;
                 detail: App.dns-detail;
                 dotted: true;
                 tone: App.dns-tone;
@@ -751,7 +779,7 @@ component NetworkPage inherits VerticalLayout {
                     horizontal-stretch: 1;
                     text: App.custom-dns;
                     placeholder: "https://dns.example/dns-query";
-                    accepted => { App.set-custom-dns(self.text); }
+                    accepted => { if (App.can-change) { App.set-custom-dns(self.text); } }
                 }
                 TextButton {
                     height: 32px;
@@ -763,8 +791,23 @@ component NetworkPage inherits VerticalLayout {
             }
         }
     }
+    if App.dns-note != "" : Callout {
+        tint: App.dns-quiet ? Kf.warn : Kf.brand;
+        height: 52px;
+        Text {
+            x: 14px;
+            width: parent.width - 26px;
+            height: 100%;
+            text: App.dns-note;
+            font-size: 12px;
+            color: Kf.text-2;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
     Setting {
         title: "Block QUIC (TCP fallback)";
+        waiting: App.waiting-for.quic;
         detail: "Keeps browsers on TCP, where the methods work";
         Switch {
             on: App.quic;
@@ -789,6 +832,55 @@ component TestCell inherits Text {
     vertical-alignment: center;
 }
 
+// One part of the connection, how it is, and the same in one word.
+component PartHealth inherits Callout {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> word;
+    in property <Tone> tone;
+    // Room for a second line of detail.
+    in property <bool> tall;
+    tint: Kf.tone(root.tone);
+    height: root.tall ? 56px : 40px;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 9px;
+        VerticalLayout { alignment: center; Dot { tone: root.tone; } }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label { text: root.title; font-size: 12.5px; font-weight: 600; }
+            Hint { text: root.detail; wrap: root.tall ? word-wrap : no-wrap; }
+        }
+        Hint { text: root.word; font-weight: 600; color: Kf.tone(root.tone); }
+    }
+}
+
+// The same on half the width.
+component SmallHealth inherits Callout {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> word;
+    in property <Tone> tone;
+    tint: Kf.tone(root.tone);
+    height: 44px;
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    VerticalLayout {
+        padding-left: 13px;
+        padding-right: 11px;
+        alignment: center;
+        spacing: 1px;
+        HorizontalLayout {
+            spacing: 6px;
+            Label { text: root.title; font-size: 12.5px; font-weight: 600; horizontal-stretch: 1; }
+            Hint { text: root.word; font-weight: 600; color: Kf.tone(root.tone); }
+        }
+        Hint { text: root.detail; }
+    }
+}
+
 component TestPage inherits VerticalLayout {
     spacing: 8px;
     PageHead {
@@ -797,7 +889,7 @@ component TestPage inherits VerticalLayout {
     }
     HorizontalLayout {
         spacing: 8px;
-        height: 74px;
+        height: 66px;
         for s in App.stages : Card {
             horizontal-stretch: 1;
             preferred-width: 0px;
@@ -805,8 +897,9 @@ component TestPage inherits VerticalLayout {
             border-width: s.running || s.best ? 1.5px : 1px;
             border-color: s.running ? Kf.border(Kf.brand) : s.best ? Kf.border(Kf.ok) : Kf.stroke;
             VerticalLayout {
-                padding: 10px;
-                spacing: 2px;
+                padding: 8px;
+                padding-left: 10px;
+                spacing: 1px;
                 alignment: center;
                 Hint { text: s.name; font-weight: 600; }
                 Label { text: s.metric; font-size: 15px; font-weight: 700; color: s.best ? Kf.ok : Kf.text; }
@@ -816,7 +909,7 @@ component TestPage inherits VerticalLayout {
     }
     Card {
         border-radius: 9px;
-        height: 29px + 4 * 32px;
+        height: 29px + App.test-lines * 30px;
         clip: true;
         VerticalLayout {
             alignment: start;
@@ -838,13 +931,13 @@ component TestPage inherits VerticalLayout {
                 Line { y: parent.height - 1px; }
             }
             Glide {
-                height: 4 * 32px;
+                height: App.test-lines * 30px;
                 serial: App.test-serial;
                 direction: App.test-direction;
                 VerticalLayout {
                     alignment: start;
                     for row in App.test-rows : Rectangle {
-                        height: 32px;
+                        height: 30px;
                         HorizontalLayout {
                             padding-left: 11px;
                             padding-right: 8px;
@@ -861,24 +954,35 @@ component TestPage inherits VerticalLayout {
             }
         }
     }
-    Callout {
-        tint: Kf.tone(App.health-tone);
-        height: 46px;
-        HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 12px;
-            spacing: 9px;
-            VerticalLayout { alignment: center; Dot { tone: App.health-tone; } }
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 1;
-                Label { text: "Engine & Driver Health"; font-size: 12.5px; font-weight: 600; }
-                Hint { text: App.health; }
-            }
-            Hint { text: App.health-word; font-weight: 600; color: Kf.tone(App.health-tone); }
+    if !App.test-wide : HorizontalLayout {
+        spacing: 8px;
+        SmallHealth {
+            title: "Your Internet";
+            detail: App.internet;
+            word: App.internet-word;
+            tone: App.internet-tone;
+        }
+        SmallHealth {
+            title: "Engine & Driver";
+            detail: App.health;
+            word: App.health-word;
+            tone: App.health-tone;
         }
     }
-    Hint { text: App.test-note; color: Kf.text-3; wrap: word-wrap; vertical-alignment: top; }
+    if App.test-wide : PartHealth {
+        title: "Your Internet";
+        detail: App.internet;
+        word: App.internet-word;
+        tone: App.internet-tone;
+    }
+    if App.test-wide : PartHealth {
+        title: "Engine & Driver";
+        // When the engine failed: what to do about it.
+        detail: App.test-note != "" ? App.test-note : App.health;
+        tall: App.test-note != "";
+        word: App.health-word;
+        tone: App.health-tone;
+    }
     Rectangle { vertical-stretch: 1; }
     if App.test-pages > 1 : Pager {
         page: App.test-page;
@@ -946,6 +1050,7 @@ component SettingsPage inherits VerticalLayout {
         detail: "In the tray at sign-in, connected by itself";
         Switch {
             on: App.autostart;
+            enabled: App.can-change;
             label: "Start with Windows";
             clicked => { App.set-autostart(!App.autostart); }
         }
@@ -956,6 +1061,7 @@ component SettingsPage inherits VerticalLayout {
         Segmented {
             options: ["Obsidian", "Paper"];
             selected: Kf.dark ? 0 : 1;
+            enabled: App.can-change;
             picked(i) => { App.set-dark(i == 0); }
         }
     }
@@ -972,6 +1078,7 @@ component SettingsPage inherits VerticalLayout {
                 alignment: center;
                 Switch {
                     on: App.check-updates;
+                    enabled: App.can-change;
                     label: "Auto-check updates";
                     clicked => { App.set-check-updates(!App.check-updates); }
                 }
@@ -980,6 +1087,7 @@ component SettingsPage inherits VerticalLayout {
     }
     Setting {
         title: "Discord UDP (Experimental)";
+        waiting: App.waiting-for.udp;
         detail: "Extra voice-channel packet handling";
         Switch {
             on: App.udp;

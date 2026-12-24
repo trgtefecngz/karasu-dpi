@@ -19,13 +19,15 @@
 //! The environment (system calls, network, engine) comes in through [`Env`], so the whole flow is
 //! tested with mocks.
 
+use crate::auto::monitor::CancelProber;
 use crate::auto::probe::{control_list, NetProber, Prober};
 use crate::auto::select::candidate_order;
 use crate::cli::ProbeResult;
 use crate::config::{Config, DnsChoice, Mode, StrategyChoice};
 use crate::dns::doh::DohClient;
-use crate::dns::intercept::DnsStats;
+use crate::dns::intercept::{DnsStats, ResolverReadiness};
 use crate::engine::{Engine, EngineOptions, StatsSnapshot, StrategyId};
+use crate::health::{self, DnsSeen, Internet, Line};
 use crate::net::isp::{self, IspInfo};
 use crate::platform::driver::{self, DriverError};
 use crate::platform::paths;
@@ -49,52 +51,81 @@ pub const BUDGET: Duration = Duration::from_secs(100);
 const SYSTEM_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// At most this many DNS comparisons or paired TLS probes run at once.
 const HOSTS_PER_BATCH: usize = 16;
-/// File name prefix and suffix of a report.
-const PREFIX: &str = "karasu-diag-";
-const SUFFIX: &str = ".txt";
 
 // ---------------------------------------------------------------------------------------------
 // Redaction
 // ---------------------------------------------------------------------------------------------
 
-/// Names that must not appear in a report: the computer and the Windows user.
+/// Names that must not appear in a report: those of the computer and of the Windows user.
 #[derive(Debug, Clone, Default)]
 pub struct Names {
-    pub computer: Option<String>,
-    pub user: Option<String>,
+    pub computers: Vec<String>,
+    /// The account's name and the name of its profile folder.
+    pub users: Vec<String>,
 }
 
 impl Names {
-    pub fn from_env() -> Names {
-        let get = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Names {
-            computer: get("COMPUTERNAME"),
-            user: get("USERNAME"),
-        }
+    /// What Windows says, and what the environment says on top of it.
+    pub fn of_this_pc() -> Names {
+        Names::with_environment(|name| std::env::var(name).ok())
+    }
+
+    /// The variables only add: they can be missing, and any program can set them.
+    fn with_environment(var: impl Fn(&str) -> Option<String>) -> Names {
+        let mut names = Names {
+            computers: crate::platform::computer_names(),
+            users: crate::platform::user_name()
+                .into_iter()
+                .chain(crate::platform::profile_folder())
+                .collect(),
+        };
+        names.computers.extend(var("COMPUTERNAME"));
+        names.users.extend(var("USERNAME"));
+        names
+    }
+
+    /// Each name with what replaces it, the longest first: "First Last" before "First".
+    fn needles(&self) -> Vec<(Vec<char>, &'static str)> {
+        let all = self
+            .computers
+            .iter()
+            .map(|n| (n, "<computer>"))
+            .chain(self.users.iter().map(|n| (n, "<user>")));
+        let mut needles: Vec<(Vec<char>, &str)> = all
+            .map(|(n, label)| {
+                let letters = n.trim().chars().map(lower).filter(|c| *c != DOT_ABOVE);
+                (letters.collect::<Vec<char>>(), label)
+            })
+            // Shorter ones would mask ordinary words.
+            .filter(|(n, _)| n.len() >= 3)
+            .collect();
+        needles.sort_by_key(|(n, _)| std::cmp::Reverse(n.len()));
+        needles
     }
 }
 
 /// Mask what a tester would not want to share: profile paths, the computer and user name, IPv4
 /// and IPv6 addresses, MAC addresses, 16-digit network ids and URLs (a custom DoH URL can carry a
-/// token). Pure except that the names come from the environment; see [`redact_with`].
+/// token). Pure except that the names are those of this PC; see [`redact_with`].
 pub fn redact(text: &str) -> String {
-    redact_with(text, &Names::from_env())
+    redact_with(text, &Names::of_this_pc())
 }
 
 /// [`redact`] with explicit names (tests).
 pub fn redact_with(text: &str, names: &Names) -> String {
+    let needles = names.needles();
     let mut s = rewrite(text, url_at);
-    s = rewrite(&s, user_path_at);
-    for (name, label) in [(&names.computer, "<computer>"), (&names.user, "<user>")] {
-        if let Some(n) = name
-            .as_deref()
-            .map(str::trim)
-            .filter(|n| n.chars().count() >= 3)
-        {
-            let needle: Vec<char> = n.chars().map(lower).collect();
-            s = rewrite(&s, |c, i| name_at(c, i, &needle, label));
+    // Before the names: a path shows where a name ends that is only partly known.
+    s = rewrite(&s, |c, i| user_path_at(c, i, &needles));
+    // All names in one pass, so that none of them is looked for in the labels already put in.
+    s = rewrite(&s, |c, i| {
+        if let Some(label) = ["<user>", "<computer>", "<url>"].into_iter().find(|l| starts_ci(c, i, l)) {
+            return Some((label.len(), label.to_owned()));
         }
-    }
+        needles
+            .iter()
+            .find_map(|(needle, label)| Some((name_at(c, i, needle)?, (*label).to_owned())))
+    });
     s = rewrite(&s, mac_at);
     s = rewrite(&s, netid_at);
     s = rewrite(&s, ipv6_at);
@@ -121,8 +152,16 @@ fn rewrite(text: &str, f: impl Fn(&[char], usize) -> Option<(usize, String)>) ->
     out
 }
 
+/// What lower casing leaves beside the "i" of a capital dotted I.
+const DOT_ABOVE: char = '\u{307}';
+
+/// One character for all case variants of a letter. The four Turkish i's count as one: a name
+/// with any of them may be written with another, depending on who changed its case.
 fn lower(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+    match c {
+        'I' | '\u{130}' | '\u{131}' => 'i',
+        _ => c.to_lowercase().next().unwrap_or(c),
+    }
 }
 
 fn is_word(c: char) -> bool {
@@ -163,40 +202,111 @@ fn url_at(c: &[char], i: usize) -> Option<(usize, String)> {
     (j > i + scheme).then(|| (j - i, "<url>".to_owned()))
 }
 
-/// `X:\Users\name` or `X:/Users/name` -> `X:\Users\<user>` (the separators found are kept).
-fn user_path_at(c: &[char], i: usize) -> Option<(usize, String)> {
-    if !c[i].is_ascii_alphabetic() || before(c, i).is_some_and(is_word) {
+/// `Users\name` or `Users/name`, with a drive before it or without one -> `Users\<user>` (the
+/// separators found are kept, also doubled ones, as in quoted text).
+fn user_path_at(c: &[char], i: usize, names: &[(Vec<char>, &str)]) -> Option<(usize, String)> {
+    if !starts_ci(c, i, "users") || !holds_user_folders(c, i) {
         return None;
     }
-    if c.get(i + 1) != Some(&':') || !matches!(c.get(i + 2), Some('\\' | '/')) {
+    let separator = |k: usize| matches!(c.get(k), Some('\\' | '/'));
+    let after = i + "users".len();
+    if !separator(after) {
         return None;
     }
-    if !starts_ci(c, i + 3, "users") || !matches!(c.get(i + 8), Some('\\' | '/')) {
+    let start = (after..).find(|k| !separator(*k)).unwrap_or(after);
+    if c.get(start).is_none_or(|x| x.is_whitespace()) {
         return None;
     }
-    let start = i + 9;
-    let mut j = start;
-    while j < c.len() && !c[j].is_whitespace() && !"\\/\"'<>|*?:".contains(c[j]) {
-        j += 1;
-    }
-    if j == start {
+    let end = user_folder_end(c, start, names);
+    if end == start {
         return None;
     }
     let prefix: String = c[i..start].iter().collect();
-    Some((j - i, format!("{prefix}<user>")))
+    Some((end - i, format!("{prefix}<user>")))
 }
 
-fn name_at(c: &[char], i: usize, needle: &[char], label: &str) -> Option<(usize, String)> {
-    let end = i + needle.len();
-    if end > c.len() || before(c, i).is_some_and(is_word) || c.get(end).is_some_and(|x| is_word(*x))
-    {
+/// Can the "users" at `i` be the folder of the users' folders? Not as the end of another word.
+/// Behind a `/` it must also be near the start: the path starts with it, or with a drive or a share.
+/// `/api/users/list` does neither.
+fn holds_user_folders(c: &[char], i: usize) -> bool {
+    // Windows paths, also those with spaces or without a drive letter.
+    if before(c, i) != Some('/') {
+        return !before(c, i).is_some_and(|x| is_word(x) || x == '-' || x == '.');
+    }
+    // Where the text around a path ends and the path begins.
+    let around = |x: &char| x.is_whitespace() || "\"'`()[]{}<>=".contains(*x);
+    let from = c[..i].iter().rposition(around).map_or(0, |k| k + 1);
+    let path = &c[from..i];
+    let separator = |x: &char| matches!(x, '\\' | '/');
+    let share = path.len() > 1 && separator(&path[0]) && separator(&path[1]);
+    let drive = path.windows(2).enumerate().any(|(k, w)| {
+        w[0].is_ascii_alphabetic() && w[1] == ':' && (k == 0 || !path[k - 1].is_alphanumeric())
+    });
+    // As Git and WSL write a drive: `/c/`, `/mnt/c/`.
+    let parts: Vec<String> = path.split(separator).filter(|p| !p.is_empty()).map(String::from_iter).collect();
+    let mounted = match parts.as_slice() {
+        [letter] => letter.len() == 1,
+        [root, letter] => root == "mnt" && letter.len() == 1,
+        _ => false,
+    };
+    // Behind a label, as in `path:/Users/name`.
+    let labelled = path.iter().rposition(|x| *x == ':').is_some_and(|k| path[k + 1..].iter().all(separator));
+    path.iter().all(separator)
+        || share
+        || drive
+        || labelled
+        || path.first().is_some_and(separator) && mounted
+        || behind_a_drive(&c[..i])
+}
+
+/// Does a path with a drive reach up to the end of `c`, spaces in its folders' names included?
+fn behind_a_drive(c: &[char]) -> bool {
+    let ends = |x: &char| "\"'`<>|*?\r\n\t".contains(*x);
+    let from = c.iter().rposition(ends).map_or(0, |k| k + 1);
+    let line = &c[from..];
+    let Some(colon) = line.iter().rposition(|x| *x == ':') else {
+        return false;
+    };
+    colon > 0
+        && line[colon - 1].is_ascii_alphabetic()
+        && (colon == 1 || !is_word(line[colon - 2]))
+        && matches!(line.get(colon + 1), Some('\\' | '/'))
+}
+
+/// Where the name of the user's folder that starts at `start` ends.
+fn user_folder_end(c: &[char], start: usize, names: &[(Vec<char>, &str)]) -> usize {
+    // What no folder name holds, or what ends the text around a path.
+    let outside = |x: char| "\"<>|*?:\r\n\t".contains(x);
+    let rest = &c[start..];
+    // A separator follows: all up to it is the name, spaces included.
+    let stop = rest.iter().position(|x| *x == '\\' || *x == '/' || outside(*x));
+    if let Some(n) = stop.filter(|n| matches!(rest[*n], '\\' | '/')) {
+        return start + n;
+    }
+    // The path ends here, and where the name ends cannot be told: one word, or a name we know
+    // when that is longer.
+    let known = names.iter().find_map(|(n, _)| name_at(c, start, n));
+    let word = rest.iter().position(|x| x.is_whitespace() || *x == '\'' || *x == '\\' || *x == '/' || outside(*x));
+    start + word.unwrap_or(rest.len()).max(known.unwrap_or(0))
+}
+
+/// How many characters from `i` on spell `needle` and stand on their own. Letters and digits join
+/// a word, "_" does not: "ali_backup" holds the name "ali".
+fn name_at(c: &[char], i: usize, needle: &[char]) -> Option<usize> {
+    if before(c, i).is_some_and(char::is_alphanumeric) {
         return None;
     }
-    c[i..end]
-        .iter()
-        .zip(needle)
-        .all(|(a, b)| lower(*a) == *b)
-        .then(|| (needle.len(), label.to_owned()))
+    let mut end = i;
+    for want in needle {
+        if lower(*c.get(end)?) != *want {
+            return None;
+        }
+        end += 1;
+        if *want == 'i' && c.get(end) == Some(&DOT_ABOVE) {
+            end += 1;
+        }
+    }
+    (!c.get(end).is_some_and(|x| x.is_alphanumeric())).then(|| end - i)
 }
 
 fn mac_at(c: &[char], i: usize) -> Option<(usize, String)> {
@@ -320,7 +430,7 @@ pub fn prune_reports(dir: &Path, keep: usize) -> Result<usize> {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX))
+        .filter(|n| n.starts_with(paths::REPORT_PREFIX) && n.ends_with(paths::REPORT_SUFFIX))
         .collect();
     names.sort();
     names.reverse(); // newest first
@@ -336,16 +446,11 @@ pub fn prune_reports(dir: &Path, keep: usize) -> Result<usize> {
 
 /// Write `text` to a new `karasu-diag-<stamp>.txt` in `dir` (never overwrites: a second report in
 /// the same second gets `-2`, `-3`, ...).
-fn write_report(dir: &Path, stamp: &str, text: &str) -> Result<PathBuf> {
+pub(crate) fn write_report(dir: &Path, stamp: &str, text: &str) -> Result<PathBuf> {
     use std::io::Write;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    crate::platform::secure::create_dirs(dir)?;
     for n in 1..100 {
-        let name = if n == 1 {
-            format!("{PREFIX}{stamp}{SUFFIX}")
-        } else {
-            format!("{PREFIX}{stamp}-{n}{SUFFIX}")
-        };
-        let path = dir.join(name);
+        let path = dir.join(paths::report_name(stamp, n));
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -444,7 +549,7 @@ pub trait Env: Sync {
     fn system_resolve(&self, host: &str, timeout: Duration) -> Option<Vec<IpAddr>>;
     /// IPv4 addresses a built-in DoH provider gives for `host`.
     fn doh_resolve(&self, provider: &DnsChoice, host: &str) -> Result<Vec<IpAddr>>;
-    fn prober(&self) -> &dyn Prober;
+    fn prober(&self) -> &Arc<dyn Prober + Send + Sync>;
     fn start_engine(&self, opts: EngineOptions) -> Result<Box<dyn DiagEngine>>;
     fn recent_log_lines(&self, n: usize) -> Vec<String>;
     /// Local time as `YYYYMMDD-HHMMSS`.
@@ -456,6 +561,12 @@ pub struct Deps {
     pub env: Box<dyn Env>,
     /// Where the report goes (`%ProgramData%\KarasuDPI\reports`).
     pub out_dir: PathBuf,
+    /// Where the [report code](crate::report_code) is kept.
+    pub code_file: PathBuf,
+    /// The connection itself is measured with this.
+    pub line: Arc<dyn Line>,
+    /// What Secure DNS saw in the last connection of the app.
+    pub last_dns: Option<DnsSeen>,
     /// Per-probe timeout of the matrix.
     pub probe_timeout: Duration,
     /// Wait after changing the engine before probing.
@@ -473,6 +584,9 @@ impl Deps {
         Deps {
             env: Box::new(SystemEnv),
             out_dir: paths::reports_dir(),
+            code_file: paths::report_code_path(),
+            line: Arc::new(health::SystemLine),
+            last_dns: None,
             probe_timeout: probe_timeout.min(crate::auto::monitor::PROBE_TIMEOUT),
             settle: crate::auto::select::SETTLE,
             budget: BUDGET,
@@ -536,35 +650,13 @@ impl Env for SystemEnv {
     }
 
     fn doh_resolve(&self, provider: &DnsChoice, host: &str) -> Result<Vec<IpAddr>> {
-        use hickory_proto::op::{Message, Query};
-        use hickory_proto::rr::{Name, RData, RecordType};
-        use std::str::FromStr;
-        let client = DohClient::new(provider)?;
-        let mut q = Message::query();
-        q.metadata.id = 0x4b44;
-        q.metadata.recursion_desired = true;
-        let name = Name::from_str(&format!("{}.", host.trim_end_matches('.')))
-            .with_context(|| format!("bad host name {host:?}"))?;
-        q.add_query(Query::query(name, RecordType::A));
-        let wire = q.to_vec().context("cannot build the DNS query")?;
-        let answer = client.resolve(&wire)?;
-        let msg = Message::from_vec(&answer).context("bad DNS answer")?;
-        let ips: Vec<IpAddr> = msg
-            .answers
-            .iter()
-            .filter_map(|r| match &r.data {
-                RData::A(a) => Some(IpAddr::V4(a.0)),
-                _ => None,
-            })
-            .collect();
-        if ips.is_empty() {
-            anyhow::bail!("the answer has no IPv4 address");
-        }
-        Ok(ips)
+        DohClient::new(provider)?.addresses(host)
     }
 
-    fn prober(&self) -> &dyn Prober {
-        &NetProber
+    fn prober(&self) -> &Arc<dyn Prober + Send + Sync> {
+        static PROBER: std::sync::LazyLock<Arc<dyn Prober + Send + Sync>> =
+            std::sync::LazyLock::new(|| Arc::new(NetProber));
+        &PROBER
     }
 
     fn start_engine(&self, opts: EngineOptions) -> Result<Box<dyn DiagEngine>> {
@@ -611,6 +703,8 @@ pub enum DnsVerdict {
     Different,
     /// One of the two lookups failed.
     Failed { system_ok: bool, doh_ok: bool },
+    /// The user's own site, with secure DNS off: nobody was asked.
+    Private,
     /// The diagnostic budget was exhausted before the lookup.
     Skipped,
 }
@@ -750,7 +844,8 @@ struct Matrix {
     rows: Vec<MatrixRow>,
     /// Why the matrix did not run at all.
     note: Option<String>,
-    stats: Option<(StatsSnapshot, Option<DnsStats>)>,
+    /// Counters of its engine, and how long that ran.
+    stats: Option<(StatsSnapshot, Option<DnsStats>, Duration)>,
 }
 
 /// What the baseline row (no strategy) showed, by host name as the report writes it.
@@ -935,7 +1030,7 @@ fn isp_section(r: &Result<IspInfo>) -> String {
                 "ISP:         {}\nASN:         AS{}\nKnown ISP:   {known}\nSource:      {}\n",
                 if i.org.is_empty() { "unknown" } else { &i.org },
                 i.asn,
-                if i.trusted {
+                if i.https_asn {
                     "https"
                 } else {
                     "secondary HTTPS provider (ordering only)"
@@ -970,7 +1065,7 @@ fn dns_section(provider: Option<&str>, rows: &[DnsRow]) -> String {
         None => {
             let _ = writeln!(
                 s,
-                "No secure DNS provider was reachable, so nothing could be compared."
+                "No secure DNS provider that may be asked was reachable, so nothing could be compared."
             );
         }
     }
@@ -1002,6 +1097,9 @@ fn dns_section(provider: Option<&str>, rows: &[DnsRow]) -> String {
             }
             DnsVerdict::Skipped => {
                 let _ = writeln!(s, "{:<28} skipped (time budget reached)", r.host);
+            }
+            DnsVerdict::Private => {
+                let _ = writeln!(s, "{:<28} not compared (secure DNS is off)", r.host);
             }
         }
     }
@@ -1085,6 +1183,45 @@ fn matrix_section(m: &Matrix, mode: Mode) -> String {
     s
 }
 
+/// The connection itself. `blocked` is how many hosts looked blocked in the matrix.
+fn internet_section(internet: &Internet, blocked: Option<usize>) -> String {
+    format!("Verdict:     {}\n{}", internet.sentence(blocked), internet.details())
+}
+
+/// Hosts that look blocked without a method. One wrong certificate alone proves nothing.
+fn look_blocked(m: &Matrix) -> Option<usize> {
+    let base = m.baseline()?;
+    let row = m.rows.iter().find(|r| r.strategy.is_none())?;
+    let one = base.blocked.len() == 1
+        && row.sites().iter().any(|c| base.blocked.contains(&c.host) && c.result == ProbeResult::BadCert);
+    Some(if one { 0 } else { base.blocked.len() })
+}
+
+fn dns_seen_lines(m: &Matrix, last: Option<&DnsSeen>) -> String {
+    let mut s = String::new();
+    if let Some((_, Some(d), ran)) = &m.stats {
+        let here = DnsSeen {
+            seen: d.seen,
+            answered: d.answered,
+            passed: d.passed,
+            watched: *ran,
+            // The matrix looked every site up.
+            quiet: d.seen == 0 && matches!(d.readiness, ResolverReadiness::Ready { .. }),
+        };
+        let _ = writeln!(s, "Lookups in this report:       {}", here.line());
+        if here.quiet {
+            let _ = writeln!(s, "    {}", health::QUIET);
+        }
+    }
+    if let Some(last) = last {
+        let _ = writeln!(s, "Lookups while last connected: {}", last.line());
+        if last.quiet {
+            let _ = writeln!(s, "    {}", health::QUIET);
+        }
+    }
+    s
+}
+
 fn counters_section(m: &Matrix, cfg: &Config) -> String {
     let mut s = String::new();
     let _ = writeln!(
@@ -1094,7 +1231,7 @@ fn counters_section(m: &Matrix, cfg: &Config) -> String {
         if cfg.udp_fake { "on" } else { "off" },
     );
     match &m.stats {
-        Some((st, dns)) => {
+        Some((st, dns, _)) => {
             let _ = writeln!(
                 s,
                 "seen={} modified={} passed={} errors={} rst_after_hello={} hello_retransmits={} quic_dropped={} udp_fakes={}",
@@ -1115,26 +1252,31 @@ fn counters_section(m: &Matrix, cfg: &Config) -> String {
     s
 }
 
-fn header(stamp: &str) -> String {
+fn header(stamp: &str, code: Option<&str>) -> String {
+    let code = code.unwrap_or(crate::report_code::NONE);
     format!(
         "Karasu DPI diagnostics report\n\
          Created: {stamp} (local time)\n\
+         Report code: {code}\n\
          \n\
          This file was made on your PC and nothing was uploaded. Please read it, then send it to the\n\
          Karasu DPI developers.\n\
          \n\
-         Included: app and Windows version, whether the app is elevated, whether the driver loads,\n\
+         Included: how well your Internet connection works, whether a VPN or another DPI tool runs,\n\
+         app and Windows version, whether the app is elevated, whether the driver loads,\n\
          your ISP name and ASN, the main settings, a comparison of DNS answers, which strategy gets\n\
          through, packet counters and the last {LOG_LINES} lines of the log.\n\
          Not included: your public IP address, network id, MAC address, gateway address, files, or\n\
          anything you typed. User name, computer name, IP and MAC addresses and links are masked\n\
          automatically (in the DNS comparison the ISP's answer is shown on purpose).\n\
+         The report code is random and was made on this PC. It only tells which reports come from\n\
+         the same PC, so that they are not counted as different people.\n\
          \n"
     )
 }
 
-fn assemble(stamp: &str, sections: &[Section]) -> String {
-    let mut out = header(stamp);
+fn assemble(stamp: &str, code: Option<&str>, sections: &[Section]) -> String {
+    let mut out = header(stamp, code);
     for (n, sec) in sections.iter().enumerate() {
         let _ = writeln!(out, "== {}. {} ==", n + 1, sec.title);
         let body = if sec.mask {
@@ -1263,7 +1405,7 @@ fn run_matrix(
     if !driver_ok {
         return skipped_matrix(
             &labels,
-            "the driver could not be loaded (see section 1)",
+            "the driver could not be loaded (see System)",
             st,
             progress,
         );
@@ -1289,6 +1431,7 @@ fn run_matrix(
             );
         }
     };
+    let ran = Instant::now();
     let row_cost = deps.settle + deps.probe_timeout + Duration::from_secs(2);
     let mut rows = Vec::new();
     for (strategy, label) in &labels {
@@ -1327,7 +1470,7 @@ fn run_matrix(
                 &[]
             };
             cells.extend(probe_batch(
-                env.prober(),
+                env.prober().as_ref(),
                 batch,
                 controls,
                 deps.probe_timeout,
@@ -1346,7 +1489,7 @@ fn run_matrix(
             },
         });
     }
-    let stats = Some((engine.stats(), engine.dns_stats()));
+    let stats = Some((engine.stats(), engine.dns_stats(), ran.elapsed()));
     drop(engine); // stops the engine; traffic is back to normal before the report is written
     Matrix {
         rows,
@@ -1365,9 +1508,19 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
 
     // Rows: the baseline plus every strategy, in the order auto-select would try them.
     let mut st = Stepper { step: 1, total: 0 };
-    // total = 4 fixed steps + matrix rows + the final write
+    // total = 5 fixed steps + matrix rows + the final write
     let rows_n = 1 + candidate_order(None, None).len();
-    st.total = 5 + rows_n;
+    st.total = 6 + rows_n;
+
+    st.tick("Checking the Internet connection", progress);
+    // First, while nothing of the app runs.
+    let prober = CancelProber {
+        inner: env.prober(),
+        cancel: &deps.cancel,
+    };
+    let gap = crate::compare::ROUND_GAP.min(deps.settle);
+    let internet = health::measure(&deps.line, &prober, &control_list(cfg), gap, &deps.cancel);
+    deps.bail_if_cancelled()?;
 
     st.tick("Collecting system information", progress);
     let driver = env.driver_check();
@@ -1395,13 +1548,16 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
 
     deps.bail_if_cancelled()?;
     st.tick("Checking secure DNS providers", progress);
-    let builtin = [
+    let mut providers = vec![
         ("cloudflare", DnsChoice::Cloudflare),
         ("google", DnsChoice::Google),
         ("quad9", DnsChoice::Quad9),
     ];
+    if matches!(cfg.dns, DnsChoice::Custom(_)) {
+        providers.push(("custom", cfg.dns.clone()));
+    }
     let reach: Vec<Reach> = std::thread::scope(|sc| {
-        let handles: Vec<_> = builtin
+        let handles: Vec<_> = providers
             .iter()
             .map(|(name, choice)| {
                 sc.spawn(move || {
@@ -1420,7 +1576,7 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
             .collect();
         handles
             .into_iter()
-            .zip(&builtin)
+            .zip(&providers)
             .map(|(h, (name, choice))| {
                 h.join().unwrap_or(Reach {
                     provider: name,
@@ -1438,13 +1594,12 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
 
     deps.bail_if_cancelled()?;
     st.tick("Comparing DNS answers", progress);
-    // The configured provider first when it is a built-in one, then the others; the first that
-    // answered is used for the comparison.
-    let preferred = builtin.iter().find(|(_, c)| *c == cfg.dns).map(|(n, _)| *n);
+    // A provider chosen by hand is the only one this comparison asks about the sites. Otherwise
+    // it is the first that answered; with secure DNS off it is not told of the user's own sites.
+    let by_hand = !matches!(cfg.dns, DnsChoice::Auto | DnsChoice::Off);
     let chosen = reach
         .iter()
-        .filter(|r| r.outcome.is_ok())
-        .min_by_key(|r| Some(r.provider) != preferred);
+        .find(|r| r.outcome.is_ok() && (!by_hand || r.choice == cfg.dns));
     let mut dns_rows = Vec::new();
     for batch in hosts.chunks(HOSTS_PER_BATCH) {
         deps.bail_if_cancelled()?;
@@ -1461,7 +1616,15 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
                 .iter()
                 .map(|h| {
                     let provider = chosen.map(|r| r.choice.clone());
+                    let private = h.own && cfg.dns == DnsChoice::Off;
                     sc.spawn(move || {
+                        if private {
+                            return DnsRow {
+                                host: h.label.clone(),
+                                verdict: DnsVerdict::Private,
+                                system: Vec::new(),
+                            };
+                        }
                         let system = env.system_resolve(&h.host, SYSTEM_RESOLVE_TIMEOUT);
                         let doh = provider.and_then(|p| env.doh_resolve(&p, &h.host).ok());
                         let verdict = compare_dns(system.as_deref(), doh.as_deref());
@@ -1527,9 +1690,18 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
     });
     sections.push(Section {
         title: "QUIC / UDP and engine counters",
-        body: counters_section(&matrix, cfg),
+        body: counters_section(&matrix, cfg) + &dns_seen_lines(&matrix, deps.last_dns.as_ref()),
         mask: true,
     });
+    // It opens the report, but only the matrix knows about blocked sites.
+    if let Some(internet) = &internet {
+        sections.insert(0, Section {
+            title: "Internet connection without the app",
+            body: internet_section(internet, look_blocked(&matrix)),
+            mask: true,
+        });
+    }
+    crate::cli::log_refused_certificates();
     let log = env.recent_log_lines(LOG_LINES);
     sections.push(Section {
         title: "Last log lines (masked)",
@@ -1544,7 +1716,8 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
     });
 
     st.tick("Writing the report", progress);
-    let text = assemble(&stamp, &sections);
+    let code = crate::report_code::load_or_create(&deps.code_file);
+    let text = assemble(&stamp, code.as_deref(), &sections);
     let path = write_report(&deps.out_dir, &stamp, &text)?;
     if let Err(e) = prune_reports(&deps.out_dir, KEEP_REPORTS) {
         tracing::warn!("cannot prune old reports: {e:#}");
@@ -1564,8 +1737,120 @@ mod tests {
 
     fn names() -> Names {
         Names {
-            computer: Some("DESKTOP-9X7Q".into()),
-            user: Some("Alice".into()),
+            computers: vec!["DESKTOP-9X7Q".into()],
+            users: vec!["Alice".into()],
+        }
+    }
+
+    #[test]
+    fn the_names_come_from_windows_whatever_the_variables_say() {
+        let windows = crate::platform::user_name().unwrap();
+        let folder = crate::platform::profile_folder().unwrap();
+        let computers = crate::platform::computer_names();
+        // No variables, and wrong ones.
+        for var in [None, Some("Somebody Else".to_owned())] {
+            let names = Names::with_environment(|_| var.clone());
+            assert!(names.users.contains(&windows) && names.users.contains(&folder), "{names:?}");
+            assert!(computers.iter().all(|c| names.computers.contains(c)), "{names:?}");
+            for name in names.users.iter().chain(&names.computers).filter(|n| n.chars().count() >= 3) {
+                let masked = redact_with(&format!("by {name} on D:\\Data"), &names);
+                assert!(masked.starts_with("by <"), "{masked}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_space_is_masked_whole() {
+        let n = Names {
+            computers: vec!["LIVING ROOM".into()],
+            // The account's name and a shorter folder name.
+            users: vec!["Alice".into(), "Alice Smith".into()],
+        };
+        let cases: &[(&str, &str)] = &[
+            (r"C:\Users\Alice Smith\AppData\x", r"C:\Users\<user>\AppData\x"),
+            (r"C:\Users\Alice Smith", r"C:\Users\<user>"),
+            (r"C:\\Users\\Alice Smith\\x", r"C:\\Users\\<user>\\x"),
+            ("opened 'C:/Users/Alice Smith' now", "opened 'C:/Users/<user>' now"),
+            // Somebody else's folder, not among the known names.
+            (r"C:\Users\carol Q Public\Desktop", r"C:\Users\<user>\Desktop"),
+            (r"C:\Users\Alice Person\Desktop", r"C:\Users\<user>\Desktop"),
+            (r"C:\Users\carol O'Brien\x", r"C:\Users\<user>\x"),
+            (r"C:\Users\carol failed: D:\x", r"C:\Users\<user> failed: D:\x"),
+            ("in D:/My Backup/Users/dave/x", "in D:/My Backup/Users/<user>/x"),
+            ("path:/Users/dave, then", "path:/Users/<user> then"),
+            ("took 3: GET /api/users/list", "took 3: GET /api/users/list"),
+            ("\"D:/x\" GET /api/users/list", "\"D:/x\" GET /api/users/list"),
+            ("alice smith on living room, ALICE too", "<user> on <computer>, <user> too"),
+        ];
+        for (input, want) in cases {
+            let once = redact_with(input, &n);
+            assert_eq!(&once, want, "input: {input}");
+            assert_eq!(redact_with(&once, &n), once, "not idempotent: {input}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_found_in_any_case_also_the_turkish_one() {
+        let n = Names {
+            computers: vec!["\u{130}ZM\u{130}R-PC".into()],
+            users: vec!["\u{131}\u{15f}\u{131}l".into(), "Ismail".into()],
+        };
+        let cases: &[(&str, &str)] = &[
+            ("by \u{131}\u{15f}\u{131}l, I\u{15e}IL, I\u{15f}\u{131}l and i\u{15f}il.", "by <user>, <user>, <user> and <user>."),
+            // Also with the dot written on its own, as lower casing a capital dotted I does.
+            ("\u{130}SMA\u{130}L ismail i\u{307}smail \u{131}sma\u{131}l", "<user> <user> <user> <user>"),
+            ("izmir-pc IZMIR-PC \u{130}zmir-Pc", "<computer> <computer> <computer>"),
+            // Letters whose other case is longer, before and after a name.
+            ("\u{130}\u{130} \u{1e9e}\u{fb01} \u{130}SMA\u{130}L \u{1f600}\u{130}", "\u{130}\u{130} \u{1e9e}\u{fb01} <user> \u{1f600}\u{130}"),
+            ("x\u{130}smail ismailo\u{11f}lu", "x\u{130}smail ismailo\u{11f}lu"),
+            ("i\u{307}", "i\u{307}"),
+        ];
+        for (input, want) in cases {
+            let once = redact_with(input, &n);
+            assert_eq!(&once, want, "input: {input}");
+            assert_eq!(redact_with(&once, &n), once, "not idempotent: {input}");
+        }
+    }
+
+    #[test]
+    fn names_joined_by_underscores_and_paths_without_a_drive_are_masked() {
+        let n = Names {
+            computers: vec!["HOME-PC".into()],
+            users: vec!["ali".into(), "user".into(), "Al".into()],
+        };
+        let cases: &[(&str, &str)] = &[
+            ("ali_backup backup_ali my_ALI_2 home-pc_old", "<user>_backup backup_<user> my_<user>_2 <computer>_old"),
+            // Words that only hold the letters stay, as do report words and names under 3.
+            ("quality valid alias ali2 Al rst_after_hello=0", "quality valid alias ali2 Al rst_after_hello=0"),
+            // A label is not searched for names.
+            ("user on home-pc", "<user> on <computer>"),
+            // Folders of somebody not among the names, without a drive.
+            ("/Users/carol/x", "/Users/<user>/x"),
+            (r"Users\carol\x", r"Users\<user>\x"),
+            (r"in \\host\Users\carol Q\x", r"in \\host\Users\<user>\x"),
+            ("see users/carol now", "see users/<user> now"),
+            ("C:/Users/ali_backup", "C:/Users/<user>"),
+            // Where the path starts, and behind a drive or a share.
+            (r"dir=Users\carol\x (/Users/carol/y)", r"dir=Users\<user>\x (/Users/<user>/y)"),
+            (r"D:\Windows.old\Users\carol\x", r"D:\Windows.old\Users\<user>\x"),
+            (r"\\host\c$\Users\carol\x", r"\\host\c$\Users\<user>\x"),
+            ("file:///C:/Users/carol/x", "file:///C:/Users/<user>/x"),
+            ("/c/Users/carol/x /mnt/d/Users/carol/y", "/c/Users/<user>/x /mnt/d/Users/<user>/y"),
+            // Behind a backslash wherever it is.
+            (r"D:\My Backup\Users\carol\x", r"D:\My Backup\Users\<user>\x"),
+            (r"\Device\HarddiskVolume3\Users\carol\x", r"\Device\HarddiskVolume3\Users\<user>\x"),
+            (r"\\host\old stuff\Users\carol\x", r"\\host\old stuff\Users\<user>\x"),
+            // A part of another path.
+            ("GET /api/users/list 3 ok/failed", "GET /api/users/list 3 ok/failed"),
+            ("route v1/users/list, path=/srv/app/users/new", "route v1/users/list, path=/srv/app/users/new"),
+            // Not a folder of a user.
+            ("power-users/x, superusers/x, api.users/x, users / admins, users/ and/or",
+             "power-users/x, superusers/x, api.users/x, users / admins, users/ and/or"),
+        ];
+        for (input, want) in cases {
+            let once = redact_with(input, &n);
+            assert_eq!(&once, want, "input: {input}");
+            assert_eq!(redact_with(&once, &n), once, "not idempotent: {input}");
         }
     }
 
@@ -1578,7 +1863,7 @@ mod tests {
                 r"C:\Users\Alice\AppData\x.log",
                 r"C:\Users\<user>\AppData\x.log",
             ),
-            ("c:/users/bob smith/f", "c:/users/<user> smith/f"),
+            ("c:/users/bob smith/f", "c:/users/<user>/f"),
             (r"\\?\D:\Users\carol", r"\\?\D:\Users\<user>"),
             (r"C:\Windows\System32", r"C:\Windows\System32"),
             // names, with word boundaries
@@ -1750,6 +2035,48 @@ mod tests {
         assert!(text.contains("Sites:       8, 2 of them own"), "{text}");
     }
 
+    /// Which provider learns the names of the sites is the user's choice.
+    #[test]
+    fn only_the_chosen_provider_is_asked_about_the_sites() {
+        let custom = DnsChoice::Custom("https://dns.example/token".into());
+        let asked_about = |dns: &DnsChoice, down: Option<&DnsChoice>| {
+            let dir = tempfile::tempdir().unwrap();
+            let env = MockEnv { down: down.cloned(), ..MockEnv::new() };
+            let world = Arc::clone(&env.world);
+            let mut cfg = Config { dns: dns.clone(), ..Config::default() };
+            sites::add(&mut cfg.sites, "secret.example").unwrap();
+            let text = read(&run(&deps(env, dir.path()), &cfg, &mut |_| {}).unwrap());
+            assert!(!text.contains("dns.example"), "{text}");
+            let lookups = std::mem::take(&mut world.lock().unwrap().lookups);
+            let of = |own: bool| {
+                let mut p: Vec<_> = lookups
+                    .iter()
+                    .filter(|(_, h)| h != "example.com" && (h == "secret.example") == own)
+                    .map(|(p, _)| p.clone())
+                    .collect();
+                p.dedup();
+                p
+            };
+            (of(true), of(false), text)
+        };
+        for by_hand in [&custom, &DnsChoice::Quad9] {
+            let (own, others, _) = asked_about(by_hand, None);
+            assert_eq!((own, others), (vec![by_hand.clone()], vec![by_hand.clone()]));
+            // No other one takes its place.
+            let (own, others, text) = asked_about(by_hand, Some(by_hand));
+            assert_eq!((own, others), (vec![], vec![]));
+            assert!(text.contains("No secure DNS provider that may be asked"), "{text}");
+        }
+        let first = vec![DnsChoice::Cloudflare];
+        let (own, others, _) = asked_about(&DnsChoice::Auto, None);
+        assert_eq!((own, others), (first.clone(), first.clone()));
+        let (own, others, _) = asked_about(&DnsChoice::Auto, Some(&DnsChoice::Cloudflare));
+        assert_eq!((own, others), (vec![DnsChoice::Google], vec![DnsChoice::Google]));
+        let (own, others, text) = asked_about(&DnsChoice::Off, None);
+        assert_eq!((own, others), (vec![], first));
+        assert!(text.contains("not compared (secure DNS is off)"), "{text}");
+    }
+
     #[test]
     fn keeps_newest_ten() {
         let dir = tempfile::tempdir().unwrap();
@@ -1802,6 +2129,8 @@ mod tests {
         strategy: Option<StrategyId>,
         paused: bool,
         calls: Vec<String>,
+        /// Which provider was asked for which name.
+        lookups: Vec<(DnsChoice, String)>,
         engines_started: usize,
         engines_stopped: usize,
     }
@@ -1828,6 +2157,7 @@ mod tests {
     }
 
     /// `disorder` is the only strategy that unblocks discord; everything else is blocked.
+    #[derive(Clone)]
     struct MockProber(Arc<Mutex<World>>);
     impl Prober for MockProber {
         fn probe(&self, host: &str, _t: Duration) -> ProbeResult {
@@ -1849,11 +2179,13 @@ mod tests {
 
     struct MockEnv {
         world: Arc<Mutex<World>>,
-        prober: MockProber,
+        prober: Arc<dyn Prober + Send + Sync>,
         driver: std::result::Result<(), (Option<u32>, String)>,
         log: Vec<String>,
         system: HashMap<String, Vec<IpAddr>>,
         doh: HashMap<String, Vec<IpAddr>>,
+        /// This provider does not answer.
+        down: Option<DnsChoice>,
     }
 
     impl MockEnv {
@@ -1861,9 +2193,10 @@ mod tests {
             let world = Arc::new(Mutex::new(World::default()));
             let ip = |s: &str| -> Vec<IpAddr> { vec![s.parse().unwrap()] };
             MockEnv {
-                prober: MockProber(Arc::clone(&world)),
+                prober: Arc::new(MockProber(Arc::clone(&world))),
                 world,
                 driver: Ok(()),
+                down: None,
                 log: vec![],
                 // The ISP answers discord.com with a block address; the other host agrees.
                 system: HashMap::from([
@@ -1896,19 +2229,21 @@ mod tests {
                 asn: 64500,
                 org: "Example Telecom".into(),
                 known: None,
-                trusted: true,
+                https_asn: true,
             })
         }
         fn system_resolve(&self, host: &str, _t: Duration) -> Option<Vec<IpAddr>> {
             self.system.get(host).cloned()
         }
-        fn doh_resolve(&self, _p: &DnsChoice, host: &str) -> Result<Vec<IpAddr>> {
+        fn doh_resolve(&self, p: &DnsChoice, host: &str) -> Result<Vec<IpAddr>> {
+            self.world.lock().unwrap().lookups.push((p.clone(), host.to_owned()));
+            anyhow::ensure!(self.down.as_ref() != Some(p), "no answer");
             self.doh
                 .get(host)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("no answer"))
         }
-        fn prober(&self) -> &dyn Prober {
+        fn prober(&self) -> &Arc<dyn Prober + Send + Sync> {
             &self.prober
         }
         fn start_engine(&self, _o: EngineOptions) -> Result<Box<dyn DiagEngine>> {
@@ -1927,6 +2262,9 @@ mod tests {
         Deps {
             env: Box::new(env),
             out_dir: dir.to_path_buf(),
+            code_file: dir.join("data").join("report-code.txt"),
+            line: Arc::new(crate::app::fake::World::new(Duration::ZERO)),
+            last_dns: None,
             probe_timeout: Duration::from_millis(50),
             settle: Duration::ZERO,
             budget: BUDGET,
@@ -2000,7 +2338,8 @@ mod tests {
         assert!(text.contains("gateway.discord.gg") && text.contains("same"));
         // Header, the recommendation read from the matrix, and progress that ends at the last step.
         assert!(text.contains("Not included: your public IP address"));
-        assert!(text.contains("== 7. Recommended strategy =="), "{text}");
+        assert!(text.contains("== 1. Internet connection without the app ==\nVerdict:     Your Internet works. "), "{text}");
+        assert!(text.contains("== 8. Recommended strategy =="), "{text}");
         assert!(text.contains("disorder (the first strategy"), "{text}");
         assert!(text.contains("AS64500") && text.contains("Example Telecom"));
         assert_eq!(steps.first().unwrap().step, 1);
@@ -2013,6 +2352,16 @@ mod tests {
             .to_str()
             .unwrap()
             .starts_with("karasu-diag-20261218-120000"));
+    }
+
+    #[test]
+    fn the_last_connection_says_whether_lookups_came() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = deps(MockEnv::new(), dir.path());
+        d.last_dns = Some(DnsSeen { watched: Duration::from_secs(600), quiet: true, ..DnsSeen::default() });
+        let text = read(&run(&d, &Config::default(), &mut |_| {}).unwrap());
+        assert!(text.contains("Lookups while last connected: seen 0, answered 0, passed on to the system 0, watched for 10 min"), "{text}");
+        assert!(text.contains(health::QUIET));
     }
 
     #[test]
@@ -2093,7 +2442,24 @@ mod tests {
         assert_eq!(tried.len(), 6);
         assert!(!tried.contains("http-host"));
         // Only the report was added to the reports folder.
-        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&out).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), 1);
+    }
+
+    #[test]
+    fn reports_of_one_pc_carry_one_code_and_none_is_written_without_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = deps(MockEnv::new(), dir.path());
+        let code = || {
+            let text = read(&run(&d, &Config::default(), &mut |_| {}).unwrap());
+            text.lines().find_map(|l| l.strip_prefix("Report code: ")).unwrap().to_owned()
+        };
+        let first = code();
+        assert_eq!(first.len(), 9, "{first}");
+        assert_eq!(code(), first);
+        assert_eq!(crate::report_code::load_or_create(&d.code_file), Some(first));
+        d.code_file = dir.path().to_path_buf();
+        let text = read(&run(&d, &Config::default(), &mut |_| {}).unwrap());
+        assert!(text.contains("\nReport code: none\n"), "{text}");
     }
 
     #[test]
