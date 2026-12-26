@@ -4,5 +4,7 @@ target/
 verify-report.txt
 verify-selfheal-report.txt
 verify-browser-report.txt
+verify-scan-report.txt
 verify-all-report.txt
+verify-app-report.txt
 paket/

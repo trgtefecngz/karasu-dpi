@@ -378,6 +378,11 @@ pub fn open_page(url: &'static str) {
     run_explorer(&format!("\"{url}\""));
 }
 
+/// Open a file with the program Windows has for it. Explorer starts that, so it does not get our rights.
+pub fn open_file(file: &Path) {
+    run_explorer(&format!("\"{}\"", file.display()));
+}
+
 /// Open the folder of `file` with the file selected.
 pub fn reveal(file: &Path) {
     run_explorer(&format!("/select,\"{}\"", file.display()));

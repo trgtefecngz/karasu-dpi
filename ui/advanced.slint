@@ -1,6 +1,6 @@
 // The four pages of the large panel.
 import { Avatar, Dot, Dropdown, Field, Glide, Hint, Icon, Icons, Kf, Label, Link, Look, MenuKind, Pager, Press, Scroll, Segmented, SignButton, Switch, Tag, TextButton, Tone, WaitDot } from "theme.slint";
-import { Action, AddressRow, App, Cell, SiteRow, StageCard, TestRow } from "app.slint";
+import { Action, AddressRow, App, Cell, ScanRow, SiteRow, StageCard, TestRow } from "app.slint";
 
 component Card inherits Rectangle {
     border-radius: 10px;
@@ -55,6 +55,9 @@ component Setting inherits Card {
     in property <bool> dotted;
     in property <Tone> tone;
     in property <bool> waiting;
+    // A second way in, beside the title.
+    in property <string> link;
+    callback follow();
     height: 56px;
     HorizontalLayout {
         padding-left: 12px;
@@ -67,6 +70,7 @@ component Setting inherits Card {
             HorizontalLayout {
                 spacing: 6px;
                 Label { text: root.title; font-weight: 500; }
+                if root.link != "" : Link { height: 20px; text: root.link; clicked => { root.follow(); } }
                 if root.waiting : VerticalLayout { alignment: center; WaitDot { } }
                 Rectangle { horizontal-stretch: 1; }
             }
@@ -731,6 +735,8 @@ component NetworkPage inherits VerticalLayout {
         title: "DPI method";
         waiting: App.waiting-for.method;
         detail: App.method-note;
+        link: "Scan";
+        follow => { App.open-scan(true); }
         HorizontalLayout {
             spacing: 4px;
             if App.can-retry : VerticalLayout {
@@ -819,6 +825,142 @@ component NetworkPage inherits VerticalLayout {
     Rectangle { vertical-stretch: 1; }
 }
 
+// ---- scan of the methods ----
+
+component ScanCell inherits Text {
+    in property <Cell> cell;
+    text: cell.text;
+    font-size: 12px;
+    font-weight: cell.tone == Tone.off ? 400 : 600;
+    color: Kf.tone(cell.tone);
+    horizontal-alignment: center;
+    vertical-alignment: center;
+}
+
+component ScanLine inherits Rectangle {
+    in property <ScanRow> item;
+    height: 25px;
+    background: item.best ? Kf.soft(Kf.brand) : transparent;
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 8px;
+        Label {
+            horizontal-stretch: 1;
+            text: root.item.name;
+            font-size: 12.5px;
+            font-weight: root.item.best || root.item.index < 0 ? 600 : 400;
+        }
+        for c in [root.item.small, root.item.browser] : ScanCell { width: 62px; cell: c; }
+        ScanCell { width: 58px; cell: { text: root.item.time, tone: Tone.off }; }
+        ScanCell { width: 50px; cell: root.item.again; }
+        VerticalLayout {
+            width: 48px;
+            alignment: center;
+            if root.item.running : Hint { text: "Trying…"; color: Kf.brand; horizontal-alignment: right; }
+            if !root.item.running && root.item.chosen : Hint { text: "Chosen"; horizontal-alignment: right; }
+            if !root.item.running && !root.item.chosen && root.item.can-use : HorizontalLayout {
+                alignment: end;
+                Link {
+                    height: 22px;
+                    text: "Use";
+                    label: "Use " + root.item.name;
+                    enabled: App.can-change;
+                    clicked => { App.use-method(root.item.index); }
+                }
+            }
+        }
+    }
+    Line { y: parent.height - 1px; }
+}
+
+component ScanPage inherits VerticalLayout {
+    spacing: 8px;
+    HorizontalLayout {
+        height: 38px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            TextButton {
+                text: "Network";
+                has-icon: true;
+                icon: Icons.left;
+                clicked => { App.open-scan(false); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label { text: "Scan the methods"; font-size: 14px; font-weight: 600; }
+            Hint { text: App.scan-line; }
+        }
+        VerticalLayout {
+            alignment: center;
+            TextButton {
+                height: 32px;
+                text: App.scanning ? "Cancel" : "Start";
+                label: App.scanning ? "Cancel the scan" : "Start the scan";
+                has-icon: true;
+                icon: App.scanning ? Icons.stop : Icons.play;
+                look: App.scanning ? Look.danger : Look.primary;
+                enabled: App.scanning || App.can-change;
+                clicked => {
+                    if (App.scanning) { App.act(Action.cancel); } else { App.run-scan(); }
+                }
+            }
+        }
+    }
+    Card {
+        border-radius: 9px;
+        height: 29px + App.scan-rows.length * 25px;
+        clip: true;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                height: 29px;
+                background: Kf.card-subtle;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 8px;
+                    Hint { text: "Method"; font-weight: 600; color: Kf.text-3; horizontal-stretch: 1; }
+                    for t in [{ text: "Small", w: 62px }, { text: "Browser", w: 62px }, { text: "Time", w: 58px }, { text: "Resent", w: 50px }] : Hint {
+                        text: t.text;
+                        width: t.w;
+                        font-weight: 600;
+                        color: Kf.text-3;
+                        horizontal-alignment: center;
+                    }
+                    Rectangle { width: 48px; }
+                }
+                Line { y: parent.height - 1px; }
+                if App.scanning : Rectangle {
+                    x: 0px;
+                    y: parent.height - 2px;
+                    height: 2px;
+                    width: parent.width * App.scan-progress;
+                    background: Kf.brand;
+                }
+            }
+            for row in App.scan-rows : ScanLine { item: row; }
+        }
+    }
+    Hint {
+        text: "Sites opened by a small and by a browser-sized message, both rounds.";
+        color: Kf.text-3;
+    }
+    Callout {
+        height: max(66px, about.preferred-height + 34px);
+        VerticalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            alignment: center;
+            spacing: 2px;
+            Label { text: App.scan-box; font-size: 12.5px; font-weight: 600; }
+            about := Hint { text: App.scan-box-detail; wrap: word-wrap; }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
 // ---- test ----
 
 component TestCell inherits Text {
@@ -886,10 +1028,20 @@ component TestPage inherits VerticalLayout {
     PageHead {
         title: "Connection Test";
         detail: App.test-subtitle;
+        VerticalLayout {
+            alignment: center;
+            TextButton {
+                text: "Open logs";
+                label: "Open the logs folder";
+                has-icon: true;
+                icon: Icons.folder;
+                clicked => { App.open-logs(); }
+            }
+        }
     }
     HorizontalLayout {
         spacing: 8px;
-        height: 66px;
+        height: 64px;
         for s in App.stages : Card {
             horizontal-stretch: 1;
             preferred-width: 0px;
@@ -989,18 +1141,35 @@ component TestPage inherits VerticalLayout {
         pages: App.test-pages;
         go(p) => { App.go-test(p); }
     }
-    // The one thing to do here, and under it what can be done with the result.
-    TextButton {
+    // What can be measured, as wide as the two parts above (the test alone takes all of it); under
+    // it what goes to others.
+    HorizontalLayout {
         height: 38px;
-        ring-radius: 8px;
-        text-size: 13px;
-        text: App.testing ? "Cancel test" : "Run test";
-        has-icon: true;
-        icon: App.testing ? Icons.stop : Icons.play;
-        look: App.testing ? Look.danger : Look.primary;
-        enabled: App.testing || App.can-change;
-        clicked => {
-            if (App.testing) { App.act(Action.cancel); } else { App.run-test(); }
+        spacing: 8px;
+        TextButton {
+            width: App.speed-offered ? (root.width - 8px) / 2 : root.width;
+            height: 38px;
+            ring-radius: 8px;
+            text-size: 13px;
+            text: App.testing ? "Cancel test" : "Run test";
+            has-icon: true;
+            icon: App.testing ? Icons.stop : Icons.play;
+            look: App.testing ? Look.danger : Look.primary;
+            enabled: App.testing || App.can-change;
+            clicked => {
+                if (App.testing) { App.act(Action.cancel); } else { App.run-test(); }
+            }
+        }
+        if App.speed-offered : TextButton {
+            width: (root.width - 8px) / 2;
+            height: 38px;
+            ring-radius: 8px;
+            text-size: 13px;
+            text: "Internet speed";
+            label: "Measure my Internet: speed, delay and lost tries";
+            has-icon: true;
+            icon: Icons.activity;
+            clicked => { App.open-test-page(2); }
         }
     }
     HorizontalLayout {
@@ -1011,7 +1180,7 @@ component TestPage inherits VerticalLayout {
             has-icon: true;
             icon: Icons.copy;
             label: "Copy a short summary without the names of your own sites";
-            enabled: !App.testing && !App.reporting;
+            enabled: !App.testing && !App.scanning && !App.measuring && !App.reporting;
             clicked => { App.copy-report(); }
         }
         TextButton {
@@ -1028,13 +1197,229 @@ component TestPage inherits VerticalLayout {
         }
         TextButton {
             width: (root.width - 16px) / 3;
-            text: "Open logs";
-            label: "Open the logs folder";
+            text: "Send report";
+            label: "Send a report to the developers";
             has-icon: true;
-            icon: Icons.folder;
-            clicked => { App.open-logs(); }
+            icon: Icons.send;
+            clicked => { App.open-test-page(1); }
         }
     }
+}
+
+// ---- pages behind the test ----
+
+component BackHead inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> detail;
+    height: 38px;
+    spacing: 9px;
+    VerticalLayout {
+        alignment: center;
+        TextButton {
+            text: "Test";
+            has-icon: true;
+            icon: Icons.left;
+            clicked => { App.open-test-page(0); }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 1;
+        Label { text: root.title; font-size: 14px; font-weight: 600; }
+        Hint { text: root.detail; }
+    }
+    @children
+}
+
+// One of the things to do in order: a number, what it is, and its button.
+component StepCard inherits Card {
+    in property <string> number;
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> ready: true;
+    height: max(68px, words.preferred-height + 24px);
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 11px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: root.ready ? Kf.soft(Kf.brand) : Kf.card-subtle;
+                Label { text: root.number; font-size: 12.5px; font-weight: 700; color: root.ready ? Kf.brand : Kf.text-3; horizontal-alignment: center; }
+            }
+        }
+        words := VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label { text: root.title; font-weight: 600; }
+            Hint { text: root.detail; wrap: word-wrap; }
+        }
+        VerticalLayout { alignment: center; @children }
+    }
+}
+
+component SendPage inherits VerticalLayout {
+    spacing: 8px;
+    BackHead {
+        title: "Send report";
+        detail: "Helps to find out what works on which provider";
+    }
+    StepCard {
+        number: "1";
+        title: "Make a report";
+        detail: App.reporting ? App.test-subtitle : App.report-line;
+        TextButton {
+            width: 104px;
+            text: App.reporting ? "Cancel" : App.report-made ? "Make again" : "Make report";
+            look: App.reporting ? Look.danger : App.report-made ? Look.plain : Look.primary;
+            enabled: App.reporting || App.can-change;
+            clicked => { if (App.reporting) { App.act(Action.cancel); } else { App.full-report(); } }
+        }
+    }
+    StepCard {
+        number: "2";
+        title: "Read it";
+        detail: "It holds your provider, Windows version, results, a VPN or DPI tool that runs, the end of the log and this PC's random code. Not your IP address; your own sites are numbered.";
+        ready: App.report-made && !App.reporting;
+        TextButton {
+            width: 104px;
+            text: "Open file";
+            enabled: App.report-made && !App.reporting;
+            clicked => { App.read-report(); }
+        }
+    }
+    StepCard {
+        number: "3";
+        title: "Fill in the form on GitHub";
+        detail: "Drag the file into it; its folder opens too. You need a GitHub account.";
+        ready: App.report-made && !App.reporting;
+        TextButton {
+            width: 104px;
+            text: "Open form";
+            look: App.report-made && !App.reporting ? Look.primary : Look.plain;
+            enabled: App.report-made && !App.reporting;
+            clicked => { App.open-form(); }
+        }
+    }
+    Callout {
+        tint: Kf.warn;
+        height: public.preferred-height + 22px;
+        public := VerticalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            alignment: center;
+            spacing: 2px;
+            Label { text: "Everybody can read the form"; font-size: 12.5px; font-weight: 600; }
+            Hint { text: "Your GitHub name stands beside it. The code in the file ties your reports together. The app sends nothing: only what you attach and write there yourself is shared."; wrap: word-wrap; }
+        }
+    }
+    Hint {
+        text: "Best with a scan: run it first under Network, next to DPI method. The report then holds its result.";
+        color: Kf.text-3;
+        wrap: word-wrap;
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+component MeasurePage inherits VerticalLayout {
+    spacing: 8px;
+    BackHead {
+        title: "Internet speed";
+        detail: App.speed-line;
+        VerticalLayout {
+            alignment: center;
+            TextButton {
+                height: 32px;
+                text: App.measuring ? "Cancel" : "Start";
+                label: App.measuring ? "Cancel measuring" : "Start measuring";
+                has-icon: true;
+                icon: App.measuring ? Icons.stop : Icons.play;
+                look: App.measuring ? Look.danger : Look.primary;
+                enabled: App.measuring || App.can-change;
+                clicked => {
+                    if (App.measuring) { App.act(Action.cancel); } else { App.run-measure(); }
+                }
+            }
+        }
+    }
+    Card {
+        border-radius: 9px;
+        height: 29px + App.speed-rows.length * 34px;
+        clip: true;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                height: 29px;
+                background: Kf.card-subtle;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    Rectangle { horizontal-stretch: 1; }
+                    for t in ["Without the app", "With the app"] : Hint {
+                        text: t;
+                        width: 118px;
+                        font-weight: 600;
+                        color: Kf.text-3;
+                        horizontal-alignment: right;
+                    }
+                }
+                Line { y: parent.height - 1px; }
+                if App.measuring : Rectangle {
+                    x: 0px;
+                    y: parent.height - 2px;
+                    height: 2px;
+                    width: parent.width * App.speed-progress;
+                    background: Kf.brand;
+                }
+            }
+            for row in App.speed-rows : Rectangle {
+                height: 34px;
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
+                    Label { text: row.name; font-size: 12.5px; horizontal-stretch: 1; }
+                    for t in [row.without, row.with] : Label {
+                        text: t;
+                        width: 118px;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: t == "Measuring…" ? Kf.brand : t == "–" ? Kf.text-3 : Kf.text;
+                        horizontal-alignment: right;
+                    }
+                }
+                Line { y: parent.height - 1px; }
+            }
+        }
+    }
+    if App.speed-result != "" : Callout {
+        height: result.preferred-height + 22px;
+        result := VerticalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            alignment: center;
+            spacing: 2px;
+            Label { text: App.speed-result; font-size: 12.5px; font-weight: 600; wrap: word-wrap; }
+            Hint { text: App.speed-about; wrap: word-wrap; }
+        }
+    }
+    Callout {
+        tint: Kf.text-3;
+        height: offer.preferred-height + 22px;
+        offer := VerticalLayout {
+            padding-left: 14px;
+            padding-right: 12px;
+            alignment: center;
+            spacing: 2px;
+            Label { text: "Before you start"; font-size: 12.5px; font-weight: 600; }
+            Hint { text: App.speed-offer; wrap: word-wrap; }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
 }
 
 // ---- settings ----
@@ -1127,8 +1512,11 @@ export component Advanced inherits Glide {
             padding-bottom: 11px;
             if App.tab == 0 && !App.detail : SitesPage { }
             if App.tab == 0 && App.detail : SitePage { }
-            if App.tab == 1 : NetworkPage { }
-            if App.tab == 2 : TestPage { }
+            if App.tab == 1 && !App.scan-open : NetworkPage { }
+            if App.tab == 1 && App.scan-open : ScanPage { }
+            if App.tab == 2 && App.test-page-open == 0 : TestPage { }
+            if App.tab == 2 && App.test-page-open == 1 : SendPage { }
+            if App.tab == 2 && App.test-page-open == 2 && App.speed-offered : MeasurePage { }
             if App.tab == 3 : SettingsPage { }
         }
     }

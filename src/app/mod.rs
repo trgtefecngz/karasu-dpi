@@ -3,6 +3,8 @@
 //! Everything here runs on the UI thread and must not block; see [`control`] for the worker.
 
 pub mod control;
+#[cfg(feature = "sim")]
+pub mod drive;
 #[cfg(any(test, feature = "preview"))]
 pub mod fake;
 pub mod text;
@@ -15,9 +17,11 @@ use crate::compare::{self, Comparison, Skip, Stage, StageResult, Verdict};
 use crate::config::{
     Config, DnsChoice, IspChoice, Mode, StrategyChoice, ThemeChoice, DEFAULT_PROFILE,
 };
+use crate::method_scan::{Doing, End, MethodScan, Round, Size};
+use crate::speed::{self, Side};
 use crate::{diag, logging, platform, sites, update};
 use anyhow::{Context, Result};
-use control::{Backend, Cmd, Controller, Event, Phase, View};
+use control::{Backend, Cmd, Controller, Event, Note, Phase, View};
 use sites::{Site, SiteId};
 use slint::winit_030::{winit, EventResult, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -31,7 +35,7 @@ mod ui {
     slint::include_modules!();
 }
 use ui::{
-    Action, AddressRow, App, Cell as TestCell, Jump, Kf, Menu, MenuKind, Panel, SiteRow, StageCard,
+    Action, AddressRow, App, ScanRow, Cell as TestCell, Jump, Kf, Menu, MenuKind, Panel, SiteRow, SpeedRow, StageCard,
     TestRow, Tone, Tray, TrayMenu, WaitingFor,
 };
 
@@ -63,6 +67,8 @@ const CANDIDATES: usize = 2;
 /// The panel is never taller than this part of the usable screen.
 const MAX_PART: f64 = 0.88;
 const TOAST_TIME: Duration = Duration::from_millis(3500);
+/// For a message that asks the user to do something.
+const TOAST_TIME_LONG: Duration = Duration::from_secs(8);
 /// How often it is looked whether a check for updates is due, and how old an answer may be.
 const UPDATE_POLL: Duration = Duration::from_secs(30 * 60);
 const UPDATE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -72,6 +78,22 @@ const UPDATE_FIRST: Duration = Duration::from_secs(20);
 const TAB_SITES: i32 = 0;
 const TAB_NETWORK: i32 = 1;
 const TAB_TEST: i32 = 2;
+
+/// The pages behind Test (`test-page-open` in ui/app.slint).
+const SUB_NONE: i32 = 0;
+const SUB_SEND: i32 = 1;
+
+/// The form for a report. Fixed text: nothing about the PC, the line or the report may ever stand in
+/// it, and [`win::open_page`] takes nothing else. The form is `.github/ISSUE_TEMPLATE/report.yml`.
+const REPORT_FORM: &str = "https://github.com/trgtefecngz/karasu-dpi/issues/new?template=report.yml";
+
+/// A report made since the app was started.
+struct Made {
+    path: PathBuf,
+    at: Instant,
+    /// When the Scan in it was made.
+    scan: Option<u64>,
+}
 
 type CheckUpdate = dyn Fn() -> Result<Option<String>> + Send + Sync;
 
@@ -163,14 +185,26 @@ fn real_backend() -> Backend {
                 sites::targets(cfg),
             )
         }),
-        diag: Box::new(|cfg, last_dns, cancel, progress| {
+        diag: Box::new(|cfg, before, cancel, progress| {
             let mut deps = diag::Deps::real(monitor::PROBE_TIMEOUT);
-            deps.last_dns = last_dns;
+            deps.last_dns = before.dns;
+            deps.last_scan = before.scan;
+            deps.last_speed = before.speed;
             deps.cancel = cancel;
             diag::run(&deps, cfg, progress)
         }),
         compare: Box::new(|cfg, known, cancel, progress| {
             compare::run(compare::Deps::real(), cfg, known, cancel, progress)
+        }),
+        scan_methods: Box::new(|cfg, cancel, progress| {
+            crate::method_scan::run(crate::method_scan::Deps::real(), cfg, cancel, progress)
+        }),
+        speed_offered: crate::speed::OFFERED,
+        speed_servers: Box::new(|cancel| {
+            crate::speed::allowed(Arc::new(crate::speed::SystemNet::default()), cancel)
+        }),
+        measure: Box::new(|cfg, known, servers, cancel, progress| {
+            crate::speed::run(crate::speed::Deps::real(), cfg, known, servers, cancel, progress)
         }),
         scan: Arc::new(crate::scan::ask),
         network: Box::new(crate::net::netid::current_link),
@@ -216,11 +250,13 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
         sites_page: Cell::new(0),
         address_page: Cell::new(0),
         test_page: Cell::new(0),
+        made: RefCell::new(None),
         undo: RefCell::new(None),
         toast_timer: slint::Timer::default(),
-        missed: Cell::new(None),
+        missed: RefCell::new(None),
         site_rows: Rc::new(VecModel::default()),
         address_rows: Rc::new(VecModel::default()),
+        scan_rows: Rc::new(VecModel::default()),
         menu_hidden_at: Cell::new(None),
         update_timer: slint::Timer::default(),
         first_check: setup.first_check,
@@ -238,6 +274,7 @@ fn run_ui(setup: Setup, instance: win::Instance) -> Result<()> {
         code_file: setup.code_file,
         exit_timer: slint::Timer::default(),
     });
+    ui.app().set_speed_offered(setup.backend.speed_offered);
     ui.wire();
     UI.with(|u| *u.borrow_mut() = Some(ui));
 
@@ -308,13 +345,17 @@ struct Ui {
     sites_page: Cell<usize>,
     address_page: Cell<usize>,
     test_page: Cell<usize>,
+    /// The last report, for "Send report".
+    made: RefCell<Option<Made>>,
     /// The list before the last removal, while its message offers to undo it.
     undo: RefCell<Option<Vec<Site>>>,
     toast_timer: slint::Timer,
-    /// An error that came while the panel was closed, such as a list that could not be saved.
-    missed: Cell<Option<String>>,
+    /// What came while the panel was closed and must not be lost: an error, such as a list that
+    /// could not be saved, or [`Note::Reopen`].
+    missed: RefCell<Option<Note>>,
     site_rows: Rc<VecModel<SiteRow>>,
     address_rows: Rc<VecModel<AddressRow>>,
+    scan_rows: Rc<VecModel<ScanRow>>,
     menu_hidden_at: Cell<Option<Instant>>,
     update_timer: slint::Timer,
     first_check: Duration,
@@ -378,8 +419,8 @@ fn sync<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     }
 }
 
-fn strings<'a>(rows: impl IntoIterator<Item = &'a str>) -> ModelRc<SharedString> {
-    ModelRc::new(VecModel::from_iter(rows.into_iter().map(SharedString::from)))
+fn strings<S: Into<SharedString>>(rows: impl IntoIterator<Item = S>) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from_iter(rows.into_iter().map(Into::into)))
 }
 
 /// Number of pages for `rows`, at least one.
@@ -423,9 +464,10 @@ impl Ui {
         a.set_version(env!("CARGO_PKG_VERSION").into());
         a.set_sites(self.site_rows.clone().into());
         a.set_addresses(self.address_rows.clone().into());
+        a.set_scan_rows(self.scan_rows.clone().into());
         a.set_dnses(strings(DNS_ROWS.iter().map(text::dns_name)));
         a.set_methods(strings(
-            std::iter::once("Auto").chain(text::METHODS.iter().map(|(_, name, _)| *name)),
+            std::iter::once("Auto".to_owned()).chain(text::METHODS.iter().map(|(id, ..)| text::method_row(*id))),
         ));
 
         a.on_act(|action| with_ui(|ui| ui.act(action)));
@@ -566,6 +608,25 @@ impl Ui {
             });
         });
         a.on_run_test(|| with_ui(Ui::run_test));
+        a.on_open_scan(|open| {
+            with_ui(|ui| {
+                ui.app().set_scan_open(open);
+                ui.slide(if open { 1 } else { -1 });
+            });
+        });
+        a.on_run_scan(|| with_ui(Ui::run_scan));
+        a.on_run_measure(|| {
+            with_ui(|ui| {
+                if ui.app().get_can_change() {
+                    ui.send(Cmd::Measure);
+                }
+            });
+        });
+        a.on_use_method(|i| {
+            if let Some((method, ..)) = usize::try_from(i).ok().and_then(|i| text::METHODS.get(i)) {
+                with_ui(|ui| ui.send(Cmd::SetMethod(StrategyChoice::Manual(*method))));
+            }
+        });
         a.on_copy_report(|| with_ui(Ui::copy_report));
         a.on_go_test(|p| with_ui(|ui| ui.go_test(p)));
 
@@ -604,6 +665,22 @@ impl Ui {
             with_ui(|ui| {
                 ui.send_sites();
                 ui.send(Cmd::Diagnose);
+            });
+        });
+        a.on_open_test_page(|page| {
+            with_ui(|ui| {
+                ui.show_report_state();
+                ui.app().set_test_page_open(page);
+                ui.slide(if page == SUB_NONE { -1 } else { 1 });
+            });
+        });
+        a.on_read_report(|| with_ui(|ui| ui.with_report(win::open_file)));
+        a.on_open_form(|| {
+            with_ui(|ui| {
+                ui.with_report(|file| {
+                    win::reveal(file);
+                    win::open_page(REPORT_FORM);
+                });
             });
         });
         a.on_undo(|| with_ui(Ui::undo));
@@ -705,8 +782,11 @@ impl Ui {
             win::round_corners(h);
             win::to_foreground(h);
         });
-        if let Some(message) = self.missed.take() {
-            self.toast(&message, Tone::Error, None);
+        // The hint is for a connection with a method at work; until there is one again it waits.
+        let working = self.view.borrow().as_ref().is_some_and(|v| v.phase == Phase::On(State::Active));
+        let missed = self.missed.borrow_mut().take_if(|n| working || *n != Note::Reopen);
+        if let Some(note) = missed {
+            self.toast_note(&note);
         }
     }
 
@@ -831,6 +911,14 @@ impl Ui {
                 if tab == TAB_SITES && a.get_detail() {
                     self.open_site(None, -1);
                 }
+                if tab == TAB_NETWORK && a.get_scan_open() {
+                    a.set_scan_open(false);
+                    self.slide(-1);
+                }
+                if tab == TAB_TEST && a.get_test_page_open() != SUB_NONE {
+                    a.set_test_page_open(SUB_NONE);
+                    self.slide(-1);
+                }
                 return;
             }
             if from == TAB_SITES {
@@ -840,7 +928,13 @@ impl Ui {
         } else {
             self.slide(0);
         }
+        if !a.get_toast_undo() {
+            // It would lie over the head of the new page.
+            self.clear_toast();
+        }
         a.set_tab(tab);
+        a.set_scan_open(false);
+        a.set_test_page_open(SUB_NONE);
         if !a.get_advanced() {
             a.set_advanced(true);
             self.move_lights();
@@ -907,6 +1001,8 @@ impl Ui {
         a.set_can_retry(false);
         a.set_can_give_up(false);
         a.set_testing(false);
+        a.set_scanning(false);
+        a.set_measuring(false);
         a.set_reporting(false);
         self.menu.set_can_test(false);
         self.tray.set_can_test(false);
@@ -936,6 +1032,13 @@ impl Ui {
             self.send_sites();
             self.test_page.set(0);
             self.send(Cmd::Test);
+        }
+    }
+
+    fn run_scan(&self) {
+        if self.app().get_can_change() {
+            self.send_sites();
+            self.send(Cmd::ScanMethods);
         }
     }
 
@@ -993,6 +1096,8 @@ impl Ui {
             compare::report(
                 &cfg,
                 v.comparison.as_deref(),
+                v.method_scan.as_deref(),
+                self.app().get_speed_offered().then_some(v.speed.as_deref()),
                 text::face(v).title,
                 &platform::windows_version(),
                 code.as_deref(),
@@ -1012,7 +1117,46 @@ impl Ui {
         }
     }
 
+    // ---- send report ----
+
+    /// Keep the report that was just made. On the page that sends it the user opens it by hand.
+    fn report_ready(&self, path: PathBuf) {
+        let sending = self.app().get_open() && self.app().get_test_page_open() == SUB_SEND;
+        if !sending {
+            win::reveal(&path);
+        }
+        // The Scan the panel shows is the one the report was given.
+        let scan = self.view.borrow().as_ref().and_then(|v| v.method_scan.as_ref().map(|s| s.at));
+        *self.made.borrow_mut() = Some(Made { path, at: Instant::now(), scan });
+        self.show_report_state();
+    }
+
+    fn show_report_state(&self) {
+        let scan = self.view.borrow().as_ref().and_then(|v| v.method_scan.as_ref().map(|s| s.at));
+        let made = self.made.borrow();
+        let (line, there) = text::report_state(made.as_ref().map(|m| (m.at.elapsed(), m.scan)), scan);
+        self.app().set_report_line(line.into());
+        self.app().set_report_made(there);
+    }
+
+    fn with_report(&self, f: impl FnOnce(&std::path::Path)) {
+        // Deleted by hand meanwhile.
+        self.made.borrow_mut().take_if(|m| !m.path.is_file());
+        match &*self.made.borrow() {
+            Some(m) => f(&m.path),
+            None => self.toast("The report file is gone. Make a new one.", Tone::Warning, None),
+        }
+        self.show_report_state();
+    }
+
     // ---- short messages ----
+
+    fn toast_note(&self, note: &Note) {
+        self.toast(&text::note(note), text::note_tone(note).into(), None);
+        if *note == Note::Reopen {
+            self.toast_timer.set_interval(TOAST_TIME_LONG);
+        }
+    }
 
     /// Show a message for a moment. `undo` is the list to go back to when the user wants that.
     fn toast(&self, message: &str, tone: Tone, undo: Option<Vec<Site>>) {
@@ -1367,7 +1511,7 @@ impl Ui {
                 let _ = slint::quit_event_loop();
             }
             Event::Changed(view) if !exiting => self.show(*view),
-            Event::Report(path) if !exiting => win::reveal(&path),
+            Event::Report(path) if !exiting => self.report_ready(path),
             Event::Changed(_) | Event::Report(_) => {}
         }
     }
@@ -1392,11 +1536,16 @@ impl Ui {
         self.show_connection(&v);
         self.show_network(&v);
         self.show_test(&v);
+        self.show_scan(&v);
+        self.show_speed(&v);
         let note = v.note.clone().filter(|_| news);
         // Started with Windows, and the network never came: without a word nobody would notice.
         let unseen = v.phase == Phase::InternetLost && self.quiet_start.get();
         if unseen || matches!(v.phase, Phase::On(State::Active | State::NotBlocked | State::NoneWorks)) {
             self.quiet_start.set(false);
+        }
+        if connection_over(&v.phase) {
+            self.missed.borrow_mut().take_if(|n| *n == Note::Reopen);
         }
         let unwanted = !v.preferences.auto_check_updates;
         *self.view.borrow_mut() = Some(v);
@@ -1412,6 +1561,7 @@ impl Ui {
         if unseen && !self.app().get_open() {
             self.open_on_start();
         }
+        self.show_report_state();
         self.show_sites();
         if first {
             self.show_update();
@@ -1426,11 +1576,10 @@ impl Ui {
                 });
         }
         if let Some(note) = note {
-            let tone = text::note_tone(&note);
             if self.app().get_open() {
-                self.toast(&text::note(&note), tone.into(), None);
-            } else if tone == text::Tone::Error {
-                self.missed.set(Some(text::note(&note)));
+                self.toast_note(&note);
+            } else {
+                keep_missed(&mut self.missed.borrow_mut(), note);
             }
         }
     }
@@ -1462,14 +1611,18 @@ impl Ui {
     fn show_connection(&self, v: &View) {
         let a = self.app();
         let testing = matches!(v.phase, Phase::Testing(_));
+        let scanning = matches!(v.phase, Phase::Scanning(_));
+        let measuring = matches!(v.phase, Phase::Measuring(_));
         let reporting = matches!(v.phase, Phase::Diag { .. });
         let leaving = v.phase == Phase::Stopping { restart: false };
-        a.set_busy(testing || reporting || leaving
+        a.set_busy(testing || scanning || measuring || reporting || leaving
             || matches!(v.phase, Phase::Stopping { .. }
                 | Phase::On(State::Starting | State::Searching | State::Reconnecting | State::Waiting)));
         a.set_testing(testing);
+        a.set_scanning(scanning);
+        a.set_measuring(measuring);
         a.set_reporting(reporting);
-        let free = !(testing || reporting || leaving);
+        let free = !(testing || scanning || measuring || reporting || leaving);
         a.set_can_change(free);
         a.set_waiting(text::waiting(v).into());
         a.set_applying(v.applying);
@@ -1611,6 +1764,69 @@ impl Ui {
         a.set_isps(strings(names));
     }
 
+    // ---- scan of the methods ----
+
+    fn show_scan(&self, v: &View) {
+        let a = self.app();
+        let scan = v.method_scan.as_deref();
+        let running = match &v.phase {
+            Phase::Scanning(at) => Some(at),
+            _ => None,
+        };
+        a.set_scan_line(match (running, scan) {
+            (Some(at), _) => text::scan_step(at),
+            (None, Some(s)) => text::scan_result(s),
+            (None, None) => "Tries every method on your enabled sites".to_owned(),
+        }
+        .into());
+        a.set_scan_progress(running.map_or(0.0, |at| (at.step - 1) as f32 / at.total as f32));
+        let best = scan.filter(|_| running.is_none()).and_then(MethodScan::best);
+        let mut rows = vec![scan_row(-1, "Without a method", scan, scan.map(|s| &s.without[..]), false)];
+        for (i, (method, name, _)) in text::METHODS.iter().enumerate() {
+            let row = scan.and_then(|s| s.rows.iter().find(|r| r.method == *method));
+            rows.push(ScanRow {
+                running: running.is_some_and(|at| at.doing == Doing::Method(*method)),
+                best: best == Some(*method),
+                chosen: v.network.strategy == StrategyChoice::Manual(*method),
+                ..scan_row(i as i32, name, scan, row.map(|r| &r.rounds[..]), row.is_some_and(|r| r.disturbs))
+            });
+        }
+        rows[0].running = running.is_some_and(|at| at.doing == Doing::Without);
+        sync(&self.scan_rows, rows);
+        let (title, detail) = scan_box(scan, running.is_some_and(|at| at.doing == Doing::Asking));
+        a.set_scan_box(title.into());
+        a.set_scan_box_detail(detail.into());
+    }
+
+    // ---- measure my Internet ----
+
+    fn show_speed(&self, v: &View) {
+        let a = self.app();
+        let s = v.speed.as_deref();
+        let running = match &v.phase {
+            Phase::Measuring(at) => Some(at),
+            _ => None,
+        };
+        a.set_speed_line(match (running, s) {
+            (Some(at), _) => text::measure_step(at),
+            (None, Some(speed::Speed { end: speed::End::Off, .. })) => "Switched off at the moment".to_owned(),
+            (None, Some(_)) => "Without the app, and with it".to_owned(),
+            (None, None) => "Speed, delay and lost tries".to_owned(),
+        }
+        .into());
+        a.set_speed_progress(running.map_or(0.0, |at| (at.step - 1) as f32 / at.total as f32));
+        a.set_speed_rows(ModelRc::new(VecModel::from_iter(speed_rows(s, running))));
+        let ended = s.filter(|_| running.is_none());
+        a.set_speed_result(ended.map_or_else(String::new, speed::Speed::sentence).into());
+        a.set_speed_about(match ended {
+            Some(speed::Speed { end: speed::End::Engine(m), .. }) => text::explain_failure(m),
+            Some(s) => text::measure_about(s),
+            None => String::new(),
+        }
+        .into());
+        a.set_speed_offer(text::measure_offer().into());
+    }
+
     // ---- connection test ----
 
     fn go_test(&self, page: i32) {
@@ -1697,6 +1913,90 @@ impl Ui {
         a.set_test_detail(detail.into());
         a.set_test_tone(tone);
     }
+}
+
+/// One line of the Scan's table. `rounds`: `None` or empty while nothing was measured.
+fn scan_row(index: i32, name: &str, scan: Option<&MethodScan>, rounds: Option<&[Round]>, disturbs: bool) -> ScanRow {
+    let none = || TestCell { text: "–".into(), tone: Tone::Off };
+    let mut row = ScanRow {
+        index,
+        name: name.into(),
+        small: none(),
+        browser: none(),
+        time: "–".into(),
+        again: none(),
+        running: false,
+        best: false,
+        chosen: false,
+        can_use: false,
+    };
+    let (Some(scan), Some(rounds)) = (scan, rounds.filter(|r| !r.is_empty())) else {
+        return row;
+    };
+    let all = scan.reachable();
+    let cell = |size| {
+        let n = scan.opened(rounds, size);
+        let (text, tone) = match (n.always, n.sometimes) {
+            _ if all == 0 => ("–".to_owned(), Tone::Off),
+            (always, 0) => (format!("{always} / {all}"), if always == all { Tone::Good } else if always > 0 { Tone::Warning } else { Tone::Off }),
+            // Not the same in both rounds.
+            (always, more) => (format!("{always}–{} / {all}", always + more), Tone::Warning),
+        };
+        TestCell { text: text.into(), tone }
+    };
+    (row.small, row.browser) = (cell(Size::Small), cell(Size::Large));
+    if disturbs {
+        row.browser = TestCell { text: "Harmful".into(), tone: Tone::Error };
+    }
+    if let Some(ms) = scan.ms(rounds) {
+        row.time = format!("{ms} ms").into();
+        let (again, of) = rounds.iter().fold((0, 0), |(a, c), r| (a + r.again, c + r.connections));
+        if let Some(percent) = (100 * again).checked_div(of) {
+            row.again = TestCell { text: format!("{percent}%").into(), tone: if percent >= 10 { Tone::Warning } else { Tone::Off } };
+        }
+        row.can_use = index >= 0 && !disturbs && scan.end != End::Running;
+    }
+    row
+}
+
+/// The table of "Measure my Internet": what was measured, without the app and with it.
+fn speed_rows(s: Option<&speed::Speed>, running: Option<&speed::Step>) -> Vec<SpeedRow> {
+    use speed::{Doing, Way};
+    type Value = fn(&Side) -> Option<String>;
+    let rows: [(&str, Doing, Value); 5] = [
+        ("Download", Doing::Transfer(Way::Down), |s| s.down_kbps().map(|k| text::mbit(Some(k)))),
+        ("Upload", Doing::Transfer(Way::Up), |s| s.up_kbps().map(|k| text::mbit(Some(k)))),
+        ("Delay", Doing::Delay, |s| s.delay_ms().map(|ms| format!("{ms} ms"))),
+        ("Delay varies by", Doing::Delay, |s| s.varies_ms().map(|ms| format!("{ms} ms"))),
+        ("Lost tries", Doing::Delay, |s| (s.tries > 0).then(|| format!("{} of {}", s.lost, s.tries))),
+    ];
+    let row = |(name, doing, value): (&str, Doing, Value)| {
+        let cell = |side: Option<&Side>, with: bool| -> SharedString {
+            if running.is_some_and(|at| at.with == with && at.doing == doing) {
+                return "Measuring…".into();
+            }
+            side.and_then(value).unwrap_or_else(|| "–".to_owned()).into()
+        };
+        SpeedRow { name: name.into(), without: cell(s.map(|s| &s.without), false), with: cell(s.map(|s| &s.with), true) }
+    };
+    rows.into_iter().map(row).collect()
+}
+
+/// The card about the box: its title and what is known.
+fn scan_box(scan: Option<&MethodScan>, asking: bool) -> (&'static str, String) {
+    const TITLE: &str = "What blocks here";
+    let text = match scan {
+        _ if asking => "Asking with a few harmless connections…".to_owned(),
+        None => "The scan takes up to two minutes. Your connection stops meanwhile and comes back as it was. Nothing is changed by itself.".to_owned(),
+        Some(s) => match (&s.end, &s.dpi) {
+            (End::Engine(m), _) => text::explain_failure(m),
+            (End::LineLost, _) => "No ordinary site answered any more. Scan again when the Internet is back.".to_owned(),
+            (_, Some(Ok(d))) => d.findings().join(" "),
+            (_, Some(Err(why))) => why.sentence().to_owned(),
+            (_, None) => "Not known yet".to_owned(),
+        },
+    };
+    (TITLE, text)
 }
 
 /// "Error 1275"
@@ -1808,7 +2108,7 @@ fn internet(v: &View) -> (String, &'static str, Tone) {
 
 /// The driver and engine apart from the sites: what is known, one word and its colour.
 fn health(v: &View) -> (String, &'static str, Tone) {
-    if matches!(v.phase, Phase::Testing(_) | Phase::Diag { .. }) {
+    if matches!(v.phase, Phase::Testing(_) | Phase::Scanning(_) | Phase::Measuring(_) | Phase::Diag { .. }) {
         return ("Being tested".to_owned(), "Testing…", Tone::Busy);
     }
     if let Some(m) = engine_error(v) {
@@ -1855,6 +2155,20 @@ fn test_remark(v: &View) -> String {
             format!("The first {} sites were measured; {} were left out.", c.sites.len(), c.left_out)
         }
         _ => "Compare Pass-through, DNS only and DNS + DPI".to_owned(),
+    }
+}
+
+/// Is the connection over, and with it what was to be said about it? Not while it is only made again,
+/// or a test runs.
+fn connection_over(phase: &Phase) -> bool {
+    matches!(phase, Phase::Off | Phase::InternetLost | Phase::Stopping { restart: false })
+}
+
+/// Keep what the user must hear when the panel opens. An error does not give way to a hint.
+fn keep_missed(missed: &mut Option<Note>, note: Note) {
+    let error = |n: &Note| text::note_tone(n) == text::Tone::Error;
+    if error(&note) || note == Note::Reopen && !missed.as_ref().is_some_and(error) {
+        *missed = Some(note);
     }
 }
 
@@ -1918,6 +2232,49 @@ mod tests {
         assert_eq!(last_result(&c), ("No sites".to_owned(), Tone::Off));
         let card = stage_card(Stage::PassThrough, Some(&c), None, best_stage(&c));
         assert_eq!((card.metric.as_str(), card.detail.as_str()), ("–", "No sites"));
+    }
+
+    #[test]
+    fn a_closed_panel_loses_neither_an_error_nor_the_hint() {
+        let mut missed = None;
+        keep_missed(&mut missed, Note::ScanDone);
+        assert_eq!(missed, None);
+        keep_missed(&mut missed, Note::Reopen);
+        keep_missed(&mut missed, Note::ScanDone);
+        assert_eq!(missed, Some(Note::Reopen));
+        keep_missed(&mut missed, Note::NotSaved);
+        keep_missed(&mut missed, Note::Reopen);
+        assert_eq!(missed, Some(Note::NotSaved));
+        // Waking up, another network or a test do not end the connection.
+        for phase in [
+            Phase::On(State::Reconnecting), Phase::On(State::Waiting), Phase::On(State::Searching),
+            Phase::Stopping { restart: true }, Phase::Testing(Stage::DnsOnly), Phase::Measuring(speed::FIRST),
+        ] {
+            assert!(!connection_over(&phase), "{phase:?}");
+        }
+        assert!(connection_over(&Phase::Off) && connection_over(&Phase::Stopping { restart: false }));
+    }
+
+    /// Whoever presses "Send report" is told what is public, and nothing goes along by itself.
+    #[test]
+    fn the_form_is_told_nothing_and_says_that_it_is_public() {
+        // The whole address: a page of the project and the name of the form, and no other value.
+        assert_eq!(REPORT_FORM, "https://github.com/trgtefecngz/karasu-dpi/issues/new?template=report.yml");
+        let form = include_str!("../../.github/ISSUE_TEMPLATE/report.yml");
+        for said in [
+            "This page is public", "Open the report file and read it before you attach it", "your GitHub name stands beside it",
+            "Bu sayfa herkese açıktır", "Rapor dosyasını eklemeden önce aç ve oku", "GitHub adın görünür",
+        ] {
+            assert!(form.contains(said), "{said}");
+        }
+        // The consent must be given, and only what a report is for is asked.
+        let consent = form.split("id: public").nth(1).unwrap();
+        assert!(consent.contains("required: true"));
+        let ids: Vec<&str> = form.lines().filter_map(|l| l.trim().strip_prefix("id: ")).collect();
+        assert_eq!(ids, ["provider", "line", "result", "file", "public"]);
+        // The panel says it too, before the browser opens.
+        let page = include_str!("../../ui/advanced.slint");
+        assert!(page.contains("Everybody can read the form") && page.contains("The app sends nothing"));
     }
 
     #[test]

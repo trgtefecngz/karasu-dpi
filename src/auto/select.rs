@@ -11,7 +11,7 @@ use crate::auto::probe::{
 };
 use crate::cli::ProbeResult;
 use crate::config::Config;
-use crate::engine::{Engine, EngineOptions, StrategyId};
+use crate::engine::{Engine, EngineOptions, Standing, StrategyId};
 use crate::net::isp::{IspInfo, KnownIsp};
 use crate::sites;
 use serde::{Deserialize, Serialize};
@@ -214,16 +214,17 @@ impl Ask<'_> {
     }
 }
 
-/// Strategies to try, without duplicates and never `HttpHost` (it does nothing on port 443):
-/// the cached one first, then the ISP's preferred order, then everything else.
+/// Strategies to try, without duplicates:
+/// the cached one first, then the ISP's preferred order, then everything else. A cached
+/// experimental one stays in its place: a search gives the known ones their chance again.
 pub fn candidate_order(cached: Option<StrategyId>, isp: Option<KnownIsp>) -> Vec<StrategyId> {
     let mut out: Vec<StrategyId> = Vec::new();
     let mut push = |s: StrategyId| {
-        if s != StrategyId::HttpHost && !out.contains(&s) {
+        if !out.contains(&s) {
             out.push(s);
         }
     };
-    if let Some(c) = cached {
+    if let Some(c) = cached.filter(|c| c.standing() != Standing::Experimental) {
         push(c);
     }
     for s in isp.unwrap_or(KnownIsp::Other).preferred_order() {
@@ -546,7 +547,12 @@ where
     }
     let mut best: Option<Candidate> = None;
     let mut current = None;
+    let mut known_helps = false;
     for c in candidate_order(cached, ask.isp.known) {
+        // The last resort: only when no known method opened anything.
+        if c.standing() == Standing::Experimental && known_helps {
+            continue;
+        }
         if ask.cancelled() {
             restore(engine);
             return Selection::without_sites(SelectOutcome::Cancelled);
@@ -568,6 +574,7 @@ where
                     score.0,
                     score.1
                 );
+                known_helps |= score.1 > 0 && c.standing() != Standing::Experimental;
                 if score.1 > 0 && best.as_ref().is_none_or(|old| score > old.score) {
                     best = Some(Candidate {
                         strategy: c,
@@ -1008,46 +1015,80 @@ mod tests {
         assert_eq!(o[1], FakeTtlSplit);
         let mut seen = std::collections::HashSet::new();
         assert!(o.iter().all(|s| seen.insert(*s)), "{o:?}");
-        assert_eq!(o.len(), StrategyId::all().len() - 1);
+        assert_eq!(o.len(), StrategyId::all().len());
         // Without a cached entry the ISP order leads.
         let o = candidate_order(None, Some(KnownIsp::TurkTelekom));
-        assert_eq!(&o[..3], &[FakeTtlSplit, Disorder, SplitSni]);
+        assert_eq!(&o[..3], &[FakeTtlSplit, FakeTtl, FakeBadSum]);
         let o = candidate_order(None, None);
-        assert_eq!(o.len(), StrategyId::all().len() - 1);
+        assert_eq!(o.len(), StrategyId::all().len());
     }
 
     #[test]
-    fn unknown_isp_order_starts_with_the_strategies_that_cut_the_name() {
+    fn unknown_isp_order_starts_with_the_decoys() {
         assert_eq!(
             candidate_order(None, None),
             vec![
-                SplitSni,
-                Disorder,
                 FakeTtlSplit,
                 FakeTtl,
                 FakeBadSum,
-                Split1
+                Split1,
+                Disorder,
+                SplitSni,
+                Overlap,
+                FakeSeq,
+                OverlapReversed,
+                FakeCopy
             ]
         );
     }
 
     #[test]
-    fn candidate_order_never_http_host() {
-        for c in [None, Some(HttpHost), Some(Split1)] {
-            for k in [None, Some(KnownIsp::Vodafone), Some(KnownIsp::Other)] {
-                assert!(!candidate_order(c, k).contains(&HttpHost), "{c:?} {k:?}");
-            }
-        }
+    fn new_methods_are_the_last_resort() {
+        // They open everything, but a known one opens something.
+        let cfg = cfg(&["a.example", "b.example"]);
+        let net = Net {
+            needs: vec![
+                ("a.example", vec![Split1, Overlap]),
+                ("b.example", vec![Overlap]),
+            ],
+            ..Net::default()
+        };
+        let r = select(&cfg, net, Cache::in_memory());
+        assert_eq!(r.outcome, SelectOutcome::Chosen(Split1));
+        assert!(!r.w.lock().unwrap().set_strategy_calls.contains(&Overlap));
+        // Nothing known helps: all of them are tried first.
+        let r = go(blocked(&[OverlapReversed, FakeCopy]));
+        assert_eq!(r.outcome, SelectOutcome::Chosen(OverlapReversed));
+        let calls = r.w.lock().unwrap().set_strategy_calls.clone();
+        assert_eq!(calls[6..], [Overlap, FakeSeq, OverlapReversed]);
+        // The next connection uses it at once; a new search asks the known ones first.
+        let again = run_with(blocked(&[OverlapReversed]), r.cache, Arc::new(AtomicBool::new(false)), None);
+        assert_eq!(again.w.lock().unwrap().set_strategy_calls, [OverlapReversed]);
+        assert_eq!(candidate_order(Some(OverlapReversed), None), candidate_order(None, None));
+        // Of several new ones the best counts, not the first that helps a little.
+        let net = Net {
+            needs: vec![
+                ("a.example", vec![Overlap, OverlapReversed]),
+                ("b.example", vec![OverlapReversed]),
+            ],
+            ..Net::default()
+        };
+        let r = select(&cfg, net, Cache::in_memory());
+        assert_eq!(r.outcome, SelectOutcome::Chosen(OverlapReversed));
+        // One that breaks an ordinary site is no resort.
+        let mut net = blocked(&[OverlapReversed, FakeCopy]);
+        net.breaks_example = vec![OverlapReversed];
+        assert_eq!(go(net).outcome, SelectOutcome::Chosen(FakeCopy));
     }
 
     #[test]
     fn select_picks_first_working() {
-        let r = go(blocked(&[Disorder, FakeTtl]));
-        assert_eq!(r.outcome, SelectOutcome::Chosen(Disorder));
+        let r = go(blocked(&[FakeTtl, Disorder]));
+        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
         let w = r.w.lock().unwrap();
-        assert_eq!(w.set_strategy_calls, vec![SplitSni, Disorder]);
+        assert_eq!(w.set_strategy_calls, vec![FakeTtlSplit, FakeTtl]);
         assert!(!w.paused);
-        assert_eq!(r.cache.get(NET).unwrap().strategy, Disorder);
+        assert_eq!(r.cache.get(NET).unwrap().strategy, FakeTtl);
         assert_eq!(r.cache.get(NET).unwrap().isp_asn, Some(13335));
     }
 
@@ -1103,27 +1144,27 @@ mod tests {
 
     #[test]
     fn broken_strategy_skipped() {
-        let mut net = blocked(&[Disorder]);
-        net.broken = vec![SplitSni];
+        let mut net = blocked(&[FakeTtl]);
+        net.broken = vec![FakeTtlSplit];
         let r = go(net);
-        assert_eq!(r.outcome, SelectOutcome::Chosen(Disorder));
+        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
         let w = r.w.lock().unwrap();
-        assert_eq!(w.set_strategy_calls, vec![SplitSni, Disorder]);
+        assert_eq!(w.set_strategy_calls, vec![FakeTtlSplit, FakeTtl]);
         assert!(!w.paused);
     }
 
     #[test]
     fn a_strategy_that_breaks_one_control_host_is_skipped() {
-        // split-sni and disorder both unblock the targets, but split-sni breaks example.com: the
+        // fake-ttl-split and fake-ttl both unblock the targets, but fake-ttl-split breaks example.com: the
         // other control host still answers, which used to hide it.
-        let mut net = blocked(&[SplitSni, Disorder]);
-        net.breaks_example = vec![SplitSni];
+        let mut net = blocked(&[FakeTtlSplit, FakeTtl]);
+        net.breaks_example = vec![FakeTtlSplit];
         let r = go(net);
-        assert_eq!(r.outcome, SelectOutcome::Chosen(Disorder));
+        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
         let w = r.w.lock().unwrap();
-        assert_eq!(w.set_strategy_calls, vec![SplitSni, Disorder]);
+        assert_eq!(w.set_strategy_calls, vec![FakeTtlSplit, FakeTtl]);
         assert!(!w.paused);
-        assert_eq!(r.cache.get(NET).unwrap().strategy, Disorder);
+        assert_eq!(r.cache.get(NET).unwrap().strategy, FakeTtl);
     }
 
     #[test]
@@ -1140,19 +1181,19 @@ mod tests {
     fn a_cached_strategy_that_breaks_a_control_host_is_not_kept() {
         // No baseline for the cached try: the failed control host is asked again with the engine
         // paused, and it answers there, so the cached strategy is dropped.
-        let mut net = blocked(&[SplitSni, Disorder]);
-        net.breaks_example = vec![SplitSni];
+        let mut net = blocked(&[FakeTtlSplit, FakeTtl]);
+        net.breaks_example = vec![FakeTtlSplit];
         let r = run_with(
             net,
-            remembers(SplitSni),
+            remembers(FakeTtlSplit),
             Arc::new(AtomicBool::new(false)),
             None,
         );
-        assert_eq!(r.outcome, SelectOutcome::Chosen(Disorder));
+        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
         let w = r.w.lock().unwrap();
-        assert_eq!(w.set_strategy_calls, vec![SplitSni, SplitSni, Disorder]);
+        assert_eq!(w.set_strategy_calls, vec![FakeTtlSplit, FakeTtlSplit, FakeTtl]);
         assert!(!w.paused);
-        assert_eq!(r.cache.get(NET).unwrap().strategy, Disorder);
+        assert_eq!(r.cache.get(NET).unwrap().strategy, FakeTtl);
     }
 
     #[test]
@@ -1219,13 +1260,13 @@ mod tests {
 
     #[test]
     fn offline_mid_run() {
-        let mut net = blocked(&[Disorder]);
+        let mut net = blocked(&[FakeTtl]);
         net.down_after_sets = Some(1);
         let r = go(net);
         assert_eq!(r.outcome, SelectOutcome::Offline);
         let w = r.w.lock().unwrap();
         assert!(w.paused);
-        assert_eq!(w.strategy, Some(SplitSni));
+        assert_eq!(w.strategy, Some(FakeTtlSplit));
         assert_eq!(
             w.set_strategy_calls.len(),
             1,
@@ -1256,7 +1297,7 @@ mod tests {
     fn cancel_stops_early() {
         // Cancelled before anything happened.
         let r = run_with(
-            blocked(&[Disorder]),
+            blocked(&[FakeTtl]),
             Cache::in_memory(),
             Arc::new(AtomicBool::new(true)),
             None,
@@ -1265,7 +1306,7 @@ mod tests {
         assert!(r.w.lock().unwrap().set_strategy_calls.is_empty());
         // Cancelled after the second candidate was set.
         let r = run_with(
-            blocked(&[FakeTtlSplit]),
+            blocked(&[SplitSni]),
             Cache::in_memory(),
             Arc::new(AtomicBool::new(false)),
             Some(2),
@@ -1343,16 +1384,16 @@ mod tests {
         let cfg = cfg(&["a.example", "b.example", "c.example"]);
         let net = Net {
             needs: vec![
-                ("a.example", vec![SplitSni, FakeTtl]),
-                ("b.example", vec![Disorder, FakeTtl]),
+                ("a.example", vec![FakeTtlSplit, Disorder]),
+                ("b.example", vec![FakeTtl, Disorder]),
                 ("c.example", vec![Split1]),
             ],
             ..Net::default()
         };
         let r = select(&cfg, net.clone(), Cache::in_memory());
-        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
+        assert_eq!(r.outcome, SelectOutcome::Chosen(Disorder));
         let w = r.w.lock().unwrap();
-        assert_eq!((w.strategy, w.paused), (Some(FakeTtl), false));
+        assert_eq!((w.strategy, w.paused), (Some(Disorder), false));
         drop(w);
         assert_eq!(
             ["a.example", "b.example", "c.example"].map(|h| r.state(h)),
@@ -1361,10 +1402,10 @@ mod tests {
         assert_eq!(watched(&r.sites), ["a.example", "b.example"]);
         // The next connection asks only those, so the closed one starts no new search.
         let again = select(&cfg, net.clone(), r.cache);
-        assert_eq!(again.outcome, SelectOutcome::Chosen(FakeTtl));
+        assert_eq!(again.outcome, SelectOutcome::Chosen(Disorder));
         assert_eq!(again.sites, r.sites);
         let w = again.w.lock().unwrap();
-        assert_eq!(w.set_strategy_calls, [FakeTtl]);
+        assert_eq!(w.set_strategy_calls, [Disorder]);
         assert!(!w.pause_calls.contains(&true) && !w.asked.contains("c.example"));
         drop(w);
         // A day later it gets another chance.
@@ -1377,15 +1418,15 @@ mod tests {
         // Of two equal ones the first in the order wins.
         let net = Net {
             needs: vec![
-                ("a.example", vec![Disorder]),
-                ("b.example", vec![FakeTtl]),
+                ("a.example", vec![FakeTtl]),
+                ("b.example", vec![Disorder]),
                 ("c.example", vec![]),
             ],
             ..Net::default()
         };
         let r = select(&cfg, net, Cache::in_memory());
-        assert_eq!(r.outcome, SelectOutcome::Chosen(Disorder));
-        assert_eq!(r.w.lock().unwrap().strategy, Some(Disorder));
+        assert_eq!(r.outcome, SelectOutcome::Chosen(FakeTtl));
+        assert_eq!(r.w.lock().unwrap().strategy, Some(FakeTtl));
     }
 
     #[test]
@@ -1681,7 +1722,7 @@ mod tests {
         let r = run(&mut eng, &MockProber { w, net }, &ask, &mut cache);
         let took = start.elapsed();
         assert_eq!(r.outcome, SelectOutcome::NoneWorks);
-        let bound = 13 * (s + 2 * t) + s + t;
+        let bound = 21 * (s + 2 * t) + s + t;
         // Some room for a busy machine.
         assert!(took < bound * 2, "{took:?}, bound {bound:?}");
         assert!(took > bound * 3 / 4, "{took:?}: not the worst case");

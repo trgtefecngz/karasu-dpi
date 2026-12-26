@@ -87,6 +87,7 @@ export global Icons {
     out property <image> play: @image-url("icons/play.svg");
     out property <image> stop: @image-url("icons/stop.svg");
     out property <image> copy: @image-url("icons/copy.svg");
+    out property <image> send: @image-url("icons/send.svg");
     out property <image> diagnostics: @image-url("icons/diagnostics.svg");
     out property <image> window: @image-url("icons/window.svg");
 }
@@ -721,7 +722,8 @@ export component MenuLayer inherits Rectangle {
         x: max(8px, min(Menu.x, root.width - self.width - 8px));
         y: Menu.bottom + 5px + self.height <= root.height - 8px ? Menu.bottom + 5px
             : max(8px, min(Menu.top - 5px - self.height, root.height - self.height - 8px));
-        width: max(Menu.width, 196px);
+        // The methods come with what the reports say of them.
+        width: max(Menu.width, Menu.kind == MenuKind.method ? 252px : 196px);
         height: root.tall;
         border-radius: 10px;
         border-width: 1px;

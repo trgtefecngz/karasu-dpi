@@ -13,36 +13,76 @@ pub enum StrategyId {
     FakeTtl,
     FakeBadSum,
     FakeTtlSplit,
-    HttpHost,
+    Overlap,
+    FakeSeq,
+    OverlapReversed,
+    FakeCopy,
+}
+
+/// What the reports say of a method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Opened most blocked sites on at least two PCs.
+    Proven,
+    /// New: no report has tried it.
+    Experimental,
+    /// No such evidence; kept for providers nobody has reported from.
+    Reserve,
+}
+
+impl Standing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Standing::Proven => "Proven",
+            Standing::Reserve => "Reserve",
+            Standing::Experimental => "Experimental",
+        }
+    }
 }
 
 impl StrategyId {
-    /// Every strategy, in the order Auto tries them when nothing else is known (`HttpHost` is
-    /// never tried by Auto). All but the last hide the name from a
-    /// DPI that reads one segment, by cutting the hello or adding a decoy:
+    /// Every strategy, in the order Auto tries them when nothing is known about the provider. The
+    /// order follows what the testers' reports say:
     ///
-    /// * `SplitSni` cuts inside the host name: beats a DPI that matches the name in one segment
-    ///   and does not reassemble.
-    /// * `Disorder` sends the pieces in reverse order: also beats a DPI that reassembles only
-    ///   in arrival order.
-    /// * `FakeTtlSplit` adds a decoy hello (dies before the server) before the cut: beats a DPI
-    ///   that reassembles but trusts the first hello it saw.
-    /// * `FakeTtl` and `FakeBadSum` send the decoy only (TTL or checksum makes the server ignore
-    ///   it): beat a DPI that judges only the first hello of a flow.
-    /// * `Split1` cuts after the first byte and leaves the name whole in the second segment: it
-    ///   beats only a DPI that needs a full record header in segment 1, so it goes last.
+    /// * `FakeTtlSplit` and `FakeTtl` send a decoy hello that dies before the server: beat a DPI
+    ///   that believes the first complete hello. They opened every blocked site in every report.
+    /// * `FakeBadSum` sends the decoy with a broken checksum: the same, where nobody checks it.
+    /// * `Split1` cuts after the first byte: beats a DPI that gives a connection up when its first
+    ///   piece is too short to be TLS. Needs no decoy.
+    /// * `Disorder` and `SplitSni` cut inside the site name, in reverse and in order: beat a DPI
+    ///   that does not put the pieces together. No report shows such a one so far.
     ///
-    /// These orders are guesses, not measured on real ISPs.
-    pub fn all() -> &'static [StrategyId] {
+    /// The new ones, tried only when none of those opens anything:
+    ///
+    /// * `Overlap` puts the decoy in front of the first piece in one packet, so far down in the
+    ///   sequence that every server throws it away as old. Needs no TTL.
+    /// * `FakeSeq` sends the decoy with a sequence number far below the window. Needs no TTL.
+    /// * `OverlapReversed` sends the second piece first, beginning one byte early with a wrong byte;
+    ///   the first piece then brings the right one. Windows servers keep the wrong one.
+    /// * `FakeCopy` is `FakeTtlSplit` with a decoy that looks like the client's own hello, for a DPI
+    ///   that knows our one decoy.
+    pub const fn all() -> &'static [StrategyId] {
         &[
-            StrategyId::SplitSni,
-            StrategyId::Disorder,
             StrategyId::FakeTtlSplit,
             StrategyId::FakeTtl,
             StrategyId::FakeBadSum,
             StrategyId::Split1,
-            StrategyId::HttpHost,
+            StrategyId::Disorder,
+            StrategyId::SplitSni,
+            StrategyId::Overlap,
+            StrategyId::FakeSeq,
+            StrategyId::OverlapReversed,
+            StrategyId::FakeCopy,
         ]
+    }
+
+    /// How much the testers' reports say for this method.
+    pub fn standing(self) -> Standing {
+        match self {
+            StrategyId::FakeTtlSplit | StrategyId::FakeTtl | StrategyId::FakeBadSum => Standing::Proven,
+            StrategyId::Split1 | StrategyId::Disorder | StrategyId::SplitSni => Standing::Reserve,
+            StrategyId::Overlap | StrategyId::FakeSeq | StrategyId::OverlapReversed | StrategyId::FakeCopy => Standing::Experimental,
+        }
     }
 
     pub fn as_str(&self) -> &'static str {
@@ -53,7 +93,10 @@ impl StrategyId {
             StrategyId::FakeTtl => "fake-ttl",
             StrategyId::FakeBadSum => "fake-bad-sum",
             StrategyId::FakeTtlSplit => "fake-ttl-split",
-            StrategyId::HttpHost => "http-host",
+            StrategyId::Overlap => "overlap",
+            StrategyId::FakeSeq => "fake-seq",
+            StrategyId::OverlapReversed => "overlap-reversed",
+            StrategyId::FakeCopy => "fake-copy",
         }
     }
 }
@@ -106,7 +149,7 @@ mod tests {
             let ser = toml::Value::try_from(s).map(|v| v.as_str().map(str::to_owned));
             assert_eq!(ser.ok().flatten().as_deref(), Some(s.to_string().as_str()));
         }
-        assert_eq!(StrategyId::all().len(), 7);
+        assert_eq!(StrategyId::all().len(), 10);
     }
 
     #[test]

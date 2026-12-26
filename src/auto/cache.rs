@@ -122,10 +122,6 @@ fn valid_key(k: &str) -> bool {
             .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b == b':')
 }
 
-fn valid_entry(e: &Entry) -> bool {
-    e.strategy != StrategyId::HttpHost
-}
-
 /// Current time in unix seconds (0 if the clock is before 1970).
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -237,9 +233,9 @@ impl Cache {
     }
 
     /// Store a result. Returns false (and stores nothing) for an invalid network id such as
-    /// `unknown`, or for `http-host`. Past [`MAX_NETWORKS`] the oldest other entry is dropped.
+    /// `unknown`. Past [`MAX_NETWORKS`] the oldest other entry is dropped.
     pub fn put(&mut self, netid: &str, e: Entry) -> bool {
-        if !valid_key(netid) || !valid_entry(&e) {
+        if !valid_key(netid) {
             return false;
         }
         self.map.insert(netid.to_owned(), e);
@@ -334,7 +330,7 @@ fn parse(text: &str, path: &Path) -> (BTreeMap<String, Entry>, BTreeMap<String, 
         None => {}
         Some(toml::Value::Table(nets)) => {
             for (k, v) in nets {
-                let entry = v.clone().try_into::<Entry>().ok().filter(valid_entry);
+                let entry = v.clone().try_into::<Entry>().ok();
                 match entry {
                     Some(e) if valid_key(k) => {
                         out.insert(k.clone(), e.cleaned());

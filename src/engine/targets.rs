@@ -36,6 +36,11 @@ impl TargetIps {
         TargetIps::default()
     }
 
+    /// Forget everything.
+    pub fn clear(&self) {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner).clear();
+    }
+
     /// Remember `ip` for `ttl` from now.
     pub fn insert(&self, ip: IpAddr, ttl: Duration) {
         self.insert_at(Instant::now(), ip, ttl);
@@ -50,6 +55,20 @@ impl TargetIps {
     /// when we have not seen it for a target yet, since either DNS answer may arrive first.
     pub fn observe_other(&self, ip: IpAddr, ttl: Duration) {
         self.remember(Instant::now(), ip, ttl, false);
+    }
+
+    /// [`observe_other`](Self::observe_other) with an explicit clock.
+    pub fn observe_other_at(&self, now: Instant, ip: IpAddr, ttl: Duration) {
+        self.remember(now, ip, ttl, false);
+    }
+
+    /// True while there is live evidence that a host outside the list uses this IP.
+    pub fn is_shared_at(&self, now: Instant, ip: IpAddr) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ip)
+            .is_some_and(|e| e.other.is_some_and(|end| end > now))
     }
 
     pub fn contains(&self, ip: IpAddr) -> bool {

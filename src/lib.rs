@@ -10,9 +10,11 @@ pub mod config;
 mod definition_test;
 pub mod diag;
 pub mod dns;
+pub mod dpi;
 pub mod engine;
 pub mod health;
 pub mod logging;
+pub mod method_scan;
 pub mod net;
 pub mod platform;
 pub mod proto;
@@ -21,5 +23,6 @@ pub mod scan;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sites;
+pub mod speed;
 pub mod targets;
 pub mod update;

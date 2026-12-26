@@ -62,6 +62,12 @@ pub(crate) fn udp_retry_due(last_failure: Option<Instant>, now: Instant) -> bool
     }
 }
 
+/// The UDP thread ended by itself. The first time it is opened again at once (`None`); when it did
+/// not last, that counts as a failure, or it would be opened anew on every look.
+fn wait_after_death(last: Option<Instant>, now: Instant) -> Option<Instant> {
+    (!udp_retry_due(last, now)).then_some(now)
+}
+
 /// A Win32 error code (`GetLastError`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Win32Error(pub(crate) u32);
@@ -199,6 +205,8 @@ struct Shared {
     stats: Arc<Stats>,
     opts: RwLock<Arc<Prepared>>,
     target_ips: TargetIps,
+    /// Addresses learned from hellos and our own lookups, see `Processor`.
+    named: TargetIps,
     /// Hop counts learned from SYN-ACKs, shared with the UDP handle.
     hops: HopTable,
     /// The last connections whose first message was rewritten, by local port and remote address:
@@ -290,6 +298,8 @@ pub struct Engine {
     udp: Mutex<Option<UdpEngine>>,
     /// When the last UDP open failed (cleared by a success or when UDP is no longer wanted).
     udp_failed_at: Mutex<Option<Instant>>,
+    /// When the UDP thread last ended by itself.
+    udp_died_at: Mutex<Option<Instant>>,
 }
 
 /// A part of the engine that may not be there at the start and is tried again in the background.
@@ -377,6 +387,7 @@ impl Engine {
             stats: Arc::new(Stats::default()),
             opts: RwLock::new(Arc::new(Prepared::new(&opts))),
             target_ips: TargetIps::new(),
+            named: TargetIps::new(),
             hops: HopTable::new(),
             rewritten: Rewritten::new(),
         });
@@ -392,7 +403,7 @@ impl Engine {
                     opts.mode
                 );
                 let warm_stop = Arc::new(AtomicBool::new(false));
-                let dns = start_dns(resolver, &opts, &shared.target_ips, &warm_stop);
+                let dns = start_dns(resolver, &opts, &shared.target_ips, &shared.named, &warm_stop);
                 let (udp, udp_failed_at) = open_udp(&opts, &shared);
                 Ok(Engine {
                     shared,
@@ -402,6 +413,7 @@ impl Engine {
                     warm_stop,
                     udp: Mutex::new(udp),
                     udp_failed_at: Mutex::new(udp_failed_at),
+                    udp_died_at: Mutex::new(None),
                 })
             }
             Err(e) => {
@@ -448,6 +460,10 @@ impl Engine {
                 .unwrap_or_else(PoisonError::into_inner),
             Arc::clone(&prepared),
         );
+        if prepared.targets != old.targets {
+            // It was learned against the old list.
+            self.shared.named.clear();
+        }
         // Also without a change: this reopens a UDP handle that failed.
         self.update_udp(&opts);
         if !prepared.acts_like(&old) {
@@ -491,6 +507,29 @@ impl Engine {
         *failed_at = failed;
     }
 
+    /// Notice a UDP handle whose thread has ended, and open it anew: at once, and
+    /// when that one does not last either, after [`UDP_RETRY_INTERVAL`]. Until then QUIC passes and browsers go around the TCP methods.
+    pub fn poll_udp(&self) {
+        let died = {
+            let mut slot = self.udp.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.as_ref().is_some_and(UdpEngine::is_running) {
+                return;
+            }
+            slot.take()
+        };
+        if let Some(old) = died {
+            tracing::error!("UDP handling ended by itself; starting it again");
+            old.stop();
+            let now = Instant::now();
+            let mut last = self.udp_died_at.lock().unwrap_or_else(PoisonError::into_inner);
+            *self.udp_failed_at.lock().unwrap_or_else(PoisonError::into_inner) =
+                wait_after_death(*last, now);
+            *last = Some(now);
+        }
+        let opts = self.dns_opts.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        self.update_udp(&opts);
+    }
+
     /// Counters of the DNS interceptor, if it is running.
     pub fn dns_stats(&self) -> Option<DnsStats> {
         self.dns.get(DnsInterceptor::stats)
@@ -524,6 +563,12 @@ impl Engine {
         }
     }
 
+    /// How many hops a decoy to this server gets on port 443; `None` when it gets none, or nothing is
+    /// known about the server yet.
+    pub fn decoy_reach(&self, to: std::net::IpAddr) -> Option<u8> {
+        super::plan::decoy_ttl(Some(self.shared.hops.get(to)?))
+    }
+
     /// Use this Secure DNS provider from now on; false when that is not possible.
     pub fn prefer_dns(&self, provider: DnsProvider, latency_ms: u64) -> bool {
         self.dns.get(|d| d.prefer(provider.name(), latency_ms)) == Some(true)
@@ -541,12 +586,12 @@ impl Engine {
         if opts().dns == DnsChoice::Off || !self.dns.claim(Instant::now()) {
             return;
         }
-        let (dns, ips, stop) =
-            (Arc::clone(&self.dns), self.shared.target_ips.clone(), Arc::clone(&self.warm_stop));
+        let (dns, stop) = (Arc::clone(&self.dns), Arc::clone(&self.warm_stop));
+        let (ips, named) = (self.shared.target_ips.clone(), self.shared.named.clone());
         let spawned = std::thread::Builder::new().name("karasu-dns-start".into()).spawn(move || {
             let resolver = catch_unwind(AssertUnwindSafe(|| prepare_dns(&opts(), Some(&stop)))).unwrap_or(None);
             // The sites may have changed while the providers were asked.
-            dns.finish(Instant::now(), || start_dns(resolver, &opts(), &ips, &stop));
+            dns.finish(Instant::now(), || start_dns(resolver, &opts(), &ips, &named, &stop));
         });
         if spawned.is_err() {
             self.dns.finish(Instant::now(), || None);
@@ -557,7 +602,7 @@ impl Engine {
     pub fn refresh_dns_targets(&self, targets: &[String]) {
         if self.dns.get(|_| ()).is_some() {
             let _ = crate::dns::flush_resolver_cache();
-            warm_targets(targets, &self.warm_stop);
+            warm_targets(targets, &self.shared.named, &self.warm_stop);
         }
     }
 
@@ -717,6 +762,10 @@ fn run_loop(shared: Arc<Shared>) {
         shared.stats.inc_seen();
         let opts = Arc::clone(&shared.opts.read().unwrap_or_else(PoisonError::into_inner));
         let outbound = addr.outbound();
+        // Not while stopping: then every packet passes.
+        if !outbound && opts.holds_back(data) && !shared.stop.load(Ordering::Acquire) {
+            continue;
+        }
         // Impostor packets were injected (by us or another tool): never rewrite those, so a
         // decoy can never be picked up and rewritten again. The one thing taken from them is an
         // inbound RST after a modified hello: our engine never injects inbound RSTs, so it is a
@@ -735,6 +784,14 @@ fn run_loop(shared: Arc<Shared>) {
         let retx = processor.take_hello_retransmits();
         if retx > 0 {
             shared.stats.add_hello_retransmits(retx);
+        }
+        let new = processor.take_connections();
+        if new > 0 {
+            shared.stats.add_connections(new);
+        }
+        let late = processor.take_late_starts();
+        if late > 0 {
+            shared.stats.add_late_starts(late);
         }
         let list = match outcome {
             Ok(Outcome::Modified(list)) => Some(list),
@@ -806,7 +863,9 @@ fn run_loop(shared: Arc<Shared>) {
 /// The packet processor of the TCP loop: shares the target IPs and mirrors learned hops into the
 /// table the UDP handle reads.
 fn new_processor(shared: &Shared) -> Processor {
-    Processor::with_target_ips(shared.target_ips.clone()).with_hop_sink(shared.hops.clone())
+    Processor::with_target_ips(shared.target_ips.clone())
+        .with_named(shared.named.clone())
+        .with_hop_sink(shared.hops.clone())
 }
 
 /// Open the UDP handle when a UDP feature is on. A failure is logged and UDP is left alone: QUIC
@@ -831,8 +890,9 @@ fn open_udp(opts: &EngineOptions, shared: &Shared) -> (Option<UdpEngine>, Option
 /// interceptor sees the queries and the engine knows the target IPs before the first
 /// connection. Best effort: failures and slow answers only mean the IPs are learned later.
 /// `stop` is set by the engine on shutdown: no further name is resolved after that (a lookup
-/// already in flight is not waited for). Only one such thread runs at a time.
-fn warm_targets(targets: &[String], stop: &Arc<AtomicBool>) {
+/// already in flight is not waited for). The answers also go to `named`, for the case that Windows
+/// asks past the interceptor. Only one such thread runs at a time.
+fn warm_targets(targets: &[String], named: &TargetIps, stop: &Arc<AtomicBool>) {
     let names = crate::dns::warm_names(targets);
     if names.is_empty() || stop.load(Ordering::SeqCst) {
         return;
@@ -841,13 +901,15 @@ fn warm_targets(targets: &[String], stop: &Arc<AtomicBool>) {
         tracing::debug!("a DNS warm-up is still running, skipping this one");
         return;
     }
-    let stop = Arc::clone(stop);
+    let (named, stop) = (named.clone(), Arc::clone(stop));
     let spawned = std::thread::Builder::new()
         .name("karasu-dns-warm".into())
         .spawn(move || {
             use std::net::ToSocketAddrs;
             warm_loop(&names, &stop, |n| {
-                let _ = (n, 443u16).to_socket_addrs();
+                for a in (n, 443u16).to_socket_addrs().into_iter().flatten() {
+                    named.insert_default(a.ip());
+                }
             });
             WARM_RUNNING.store(false, Ordering::SeqCst);
         });
@@ -902,12 +964,13 @@ fn start_dns(
     client: Option<FailoverResolver>,
     opts: &EngineOptions,
     target_ips: &TargetIps,
+    named: &TargetIps,
     warm_stop: &Arc<AtomicBool>,
 ) -> Option<DnsInterceptor> {
     let client = client?;
     match DnsInterceptor::start(client, opts.targets.clone(), target_ips.clone()) {
         Ok(d) => {
-            warm_targets(&opts.targets, warm_stop);
+            warm_targets(&opts.targets, named, warm_stop);
             Some(d)
         }
         Err(e) => {
@@ -920,10 +983,21 @@ fn start_dns(
 #[cfg(test)]
 mod tests {
     use super::{Late, DNS_RETRY_INTERVAL};
-    use super::{claim_warm_slot, engine_alive, udp_retry_due, warm_loop, Rewritten, UDP_RETRY_INTERVAL};
+    use super::{claim_warm_slot, engine_alive, udp_retry_due, wait_after_death, warm_loop, Rewritten, UDP_RETRY_INTERVAL};
     use crate::engine::StrategyId;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_udp_thread_that_ended_comes_back_but_not_in_a_loop() {
+        let t = Instant::now();
+        assert!(udp_retry_due(wait_after_death(None, t), t), "at once");
+        let again = t + Duration::from_secs(1);
+        let wait = wait_after_death(Some(t), again);
+        assert!(!udp_retry_due(wait, again), "it did not last");
+        assert!(udp_retry_due(wait, again + UDP_RETRY_INTERVAL));
+        assert_eq!(wait_after_death(Some(t), t + UDP_RETRY_INTERVAL), None, "it did last");
+    }
 
     #[test]
     fn udp_retry_is_rate_limited() {

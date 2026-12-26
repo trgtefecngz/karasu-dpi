@@ -14,7 +14,7 @@ pub struct SniInfo {
 pub enum SplitAt {
     /// Cut after the first `n` bytes.
     First(usize),
-    /// Cut in the middle of the SNI host name.
+    /// Cut inside the SNI host name, see [`name_cut`].
     MidSni,
     /// Cut right before the SNI host name.
     BeforeSni,
@@ -197,6 +197,20 @@ pub fn is_hello_prefix(payload: &[u8]) -> bool {
         && payload.get(2).is_none_or(|m| *m <= 0x04)
 }
 
+/// Where to cut the host name `host`: in the middle of its registered domain (`discord.gg` in
+/// `gateway-us-east1-b.discord.gg`). The middle of the whole name would leave the domain, which is
+/// what a DPI looks for, in one piece.
+pub fn name_cut(host: &str) -> usize {
+    let end = host.trim_end_matches('.').len();
+    let name = &host[..end];
+    let mut dots = name.rmatch_indices('.').map(|(i, _)| i + 1);
+    let labels: Vec<&str> = name.rsplitn(3, '.').collect();
+    let two = labels.len() >= 2
+        && crate::targets::is_public_suffix(&[labels[1], labels[0]].map(str::to_ascii_lowercase).each_ref().map(String::as_str));
+    let start = dots.nth(if two { 2 } else { 1 }).unwrap_or(0);
+    start + (end - start) / 2
+}
+
 /// Sorted cut offsets, each strictly inside `1..payload.len()`.
 pub fn split_points(payload: &[u8], sni: &SniInfo, mode: SplitAt) -> Vec<usize> {
     let total = payload.len();
@@ -205,7 +219,7 @@ pub fn split_points(payload: &[u8], sni: &SniInfo, mode: SplitAt) -> Vec<usize> 
         SplitAt::BeforeSni => Some(sni.offset),
         SplitAt::MidSni => {
             if sni.len >= 2 {
-                sni.offset.checked_add(sni.len / 2)
+                sni.offset.checked_add(name_cut(&sni.host))
             } else {
                 None
             }
@@ -215,6 +229,74 @@ pub fn split_points(payload: &[u8], sni: &SniInfo, mode: SplitAt) -> Vec<usize> 
     v.sort_unstable();
     v.dedup();
     v
+}
+
+/// An allowed host name of exactly `len` characters; `None` for fewer than 4.
+pub fn allowed_name(len: usize) -> Option<String> {
+    const END: &str = ".www.w3.org";
+    let fill = |n: usize| -> String {
+        // Labels of at most 50 characters, none of them empty.
+        (0..n).map(|i| if i % 50 == 49 && i + 1 < n { '.' } else { (b'a' + (i % 23) as u8) as char }).collect()
+    };
+    match len {
+        0..=3 => None,
+        4 => Some(format!("{}.de", fill(1))),
+        10 => Some(END[1..].to_owned()),
+        n if n > END.len() => Some(fill(n - END.len()) + END),
+        n => Some(fill(n - 4) + ".org"),
+    }
+}
+
+/// The client's own hello (`hello`, from its record header on; it may be cut off behind the name)
+/// with an allowed name of the same length and other random, session and key share values. Same
+/// length, same extensions in the same order. The same hello gives the same copy, so a repeat gets
+/// the same decoy. `None` when there is no allowed name of that length.
+pub fn copy_with_other_name(hello: &[u8], sni: &SniInfo) -> Option<Vec<u8>> {
+    let name = allowed_name(sni.len)?;
+    let mut out = hello.to_vec();
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    for b in hello.get(11..43)? {
+        x = (x ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(23);
+    }
+    let mut noise = |part: &mut [u8]| {
+        for b in part {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+    };
+    noise(out.get_mut(11..43)?);
+    let mut c = Cur { buf: hello, pos: 43 };
+    // The parts that are there; a hello that goes on in a later segment ends the walk early.
+    let mut walk = || -> Option<()> {
+        let sid = usize::from(c.u8()?);
+        noise(out.get_mut(c.pos..c.pos.checked_add(sid)?)?);
+        c.skip(sid)?;
+        let ciphers = c.u16()?;
+        c.skip(ciphers)?;
+        let compression = usize::from(c.u8()?);
+        c.skip(compression)?;
+        c.u16()?;
+        loop {
+            let (kind, len) = (c.u16()?, c.u16()?);
+            let end = c.pos.checked_add(len)?;
+            if kind == 0x0033 {
+                c.u16()?;
+                while c.pos < end {
+                    c.u16()?; // group
+                    let key = c.u16()?;
+                    let to = c.pos.checked_add(key)?.min(end).min(hello.len());
+                    noise(out.get_mut(c.pos..to)?);
+                    c.skip(key)?;
+                }
+            }
+            c.pos = end;
+        }
+    };
+    let _ = walk();
+    out.get_mut(sni.offset..sni.offset.checked_add(sni.len)?)?.copy_from_slice(name.as_bytes());
+    Some(out)
 }
 
 fn put_u16(out: &mut Vec<u8>, v: usize) {
@@ -301,9 +383,25 @@ pub fn probe_client_hello(
     session_id: &[u8; 32],
     x25519_pub: &[u8; 32],
 ) -> Vec<u8> {
+    padded_hello(host, PROBE_PAD, random, session_id, x25519_pub)
+}
+
+/// The same without the padding: it fits one TCP segment, and the name begins behind byte 100.
+pub fn short_client_hello(
+    host: &str,
+    random: &[u8; 32],
+    session_id: &[u8; 32],
+    x25519_pub: &[u8; 32],
+) -> Vec<u8> {
+    padded_hello(host, 0, random, session_id, x25519_pub)
+}
+
+fn padded_hello(host: &str, pad: usize, random: &[u8; 32], session_id: &[u8; 32], x25519_pub: &[u8; 32]) -> Vec<u8> {
     let host = host.as_bytes().get(..host.len().min(255)).unwrap_or(b"");
     let mut exts = Vec::new();
-    ext(&mut exts, 0x0015, &[0u8; PROBE_PAD]); // padding, before the name
+    if pad > 0 {
+        ext(&mut exts, 0x0015, &vec![0u8; pad]); // padding, before the name
+    }
     let mut sn = Vec::new();
     put_u16(&mut sn, host.len() + 3);
     sn.push(0);
@@ -352,6 +450,21 @@ pub fn probe_client_hello(
     put_u16(&mut rec, hs.len());
     rec.extend_from_slice(&hs);
     rec
+}
+
+/// `hello` (one whole record) as two TLS records, cut in the middle of the domain. `None` when it
+/// holds no name.
+pub fn in_two_records(hello: &[u8]) -> Option<Vec<u8>> {
+    let sni = find_sni(hello)?;
+    let cut = sni.offset + name_cut(&sni.host);
+    let (first, second) = (hello.get(5..cut)?, hello.get(cut..)?);
+    let mut two = Vec::with_capacity(hello.len() + 5);
+    for part in [first, second] {
+        two.extend_from_slice(&hello[..3]);
+        put_u16(&mut two, part.len());
+        two.extend_from_slice(part);
+    }
+    Some(two)
 }
 
 /// Test helper: ~1.8 KB Chrome-like ClientHello with a 1216-byte X25519MLKEM768 key share.
@@ -413,7 +526,7 @@ pub(crate) fn big_hello(host: &str, sni_first: bool, pre_pad: usize) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::http::{find_host, mangle_host};
+    use crate::proto::http::find_host;
 
     const FIXTURE_HEX: &str = include_str!("fixtures/discord_client_hello.hex");
 
@@ -619,7 +732,6 @@ mod tests {
             }
             let _ = is_client_hello(&d);
             let _ = find_host(&d);
-            let _ = mangle_host(&d);
             if let Some(s) = find_sni(&d) {
                 assert!(s.offset + s.len <= d.len());
                 for m in [

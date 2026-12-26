@@ -1,0 +1,18 @@
+# Stop list for the "Internet speed" measurement of Karasu DPI.
+#
+# When the user presses Start, and only then, the app reads this file before it contacts a measuring
+# server. The file can only switch things off: it cannot add a server, or change an address or a limit.
+#
+# One instruction on a line:
+#   off             stops the whole measurement
+#   stop <host>     stops one built-in server
+#
+# The built-in servers:
+#   speedtest.cesnet.cz
+#   librespeed.turris.cz
+#   fra.speedtest.clouvider.net
+#
+# Text after a # is a comment. A line the app does not know is ignored, and a file over 16 KB as a
+# whole. GitHub may hand out the previous file for a few minutes after a change.
+#
+# Nothing is stopped at the moment.

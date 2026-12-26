@@ -1,16 +1,18 @@
 # One-command live regression: builds the sim exe once, asks for administrator rights ONCE (one UAC prompt), then runs
 #   1. scripts\verify-strategies.ps1                (every strategy against the simulator, DoH, stop)
 #   2. scripts\verify-selfheal.ps1                  (the self-healing supervisor, scenarios a-f)
-#   3. scripts\verify-browser.ps1 -OnlyAuto         (a real browser through Auto)
+#   3. scripts\verify-browser.ps1 -OnlyAuto         (a real browser through Auto and the new methods)
+#   4. scripts\verify-scan.ps1                      (the Scan against every simulated box, and ordinary sites under every method)
+#   5. scripts\verify-app.ps1                       (the tray app's own worker: connect, Scan, Use, Apply, test, measure, Cancel, report, Quit)
 # one after the other, with no prompt in between, and prints one combined summary.
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\verify-all.ps1 [-NoPause] [-NoBuild]
-# Needs internet access, curl.exe and Chrome or Edge (for the browser part). Expected time: about 13 minutes
-# (strategies about 2.5, self-heal about 7.5, browser about 3).
+# Needs internet access, curl.exe and Chrome or Edge (for the browser part). Expected time: about 40 minutes
+# (strategies about 2.5, self-heal about 7.5, browser about 6, scan about 7) and about 15 for the app, which also uses up to 400 MB.
 #
 # The sub-scripts are reused as they are (no copied code): each is started elevated with -Elevated -NoPause, so none of
 # them builds, asks for UAC or waits for Enter. Each keeps its own report in the repository root:
-#   verify-report.txt, verify-selfheal-report.txt, verify-browser-report.txt
-# and this script adds verify-all-report.txt (the combined summary; the three reports are NOT merged into it).
+#   verify-report.txt, verify-selfheal-report.txt, verify-browser-report.txt, verify-scan-report.txt
+# and this script adds verify-all-report.txt (the combined summary; the reports are NOT merged into it).
 # Exit code: 0 all PASS; 1 at least one FAIL (or a sub-script that wrote no report); 3 no FAIL but something INVALID
 # (a baseline did not fail: nothing is proven); 2 build, elevation or setup problem.
 param([switch]$Elevated, [switch]$NoPause, [switch]$NoBuild)
@@ -23,7 +25,9 @@ $combined = Join-Path $root 'verify-all-report.txt'
 $parts = @(
     @{ Name = 'strategies'; Script = 'verify-strategies.ps1'; Extra = @();            Report = 'verify-report.txt' },
     @{ Name = 'self-heal';  Script = 'verify-selfheal.ps1';   Extra = @();            Report = 'verify-selfheal-report.txt' },
-    @{ Name = 'browser';    Script = 'verify-browser.ps1';    Extra = @('-OnlyAuto'); Report = 'verify-browser-report.txt' }
+    @{ Name = 'browser';    Script = 'verify-browser.ps1';    Extra = @('-OnlyAuto'); Report = 'verify-browser-report.txt' },
+    @{ Name = 'scan';       Script = 'verify-scan.ps1';       Extra = @();            Report = 'verify-scan-report.txt' },
+    @{ Name = 'app';        Script = 'verify-app.ps1';        Extra = @();            Report = 'verify-app-report.txt' }
 )
 
 if (-not $Elevated) {
@@ -103,7 +107,7 @@ Add-Line ''
 Add-Line '=== COMBINED SUMMARY ==='
 $table = ($rows | Select-Object Part, Verdict, ExitCode, Seconds, Overall, Report | Format-Table -AutoSize -Wrap | Out-String -Width 220)
 foreach ($l in ($table -split "`r?`n")) { if ($l.Trim()) { Add-Line $l } }
-Add-Line "total time: $mins minutes (target: 13 minutes or less)"
+Add-Line "total time: $mins minutes (expected: about 40 minutes)"
 $failed = @($rows | Where-Object { $_.Verdict -eq 'FAIL' })
 $invalid = @($rows | Where-Object { $_.Verdict -eq 'INVALID' })
 $exitCode = 0

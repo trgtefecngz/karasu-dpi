@@ -38,7 +38,8 @@ Some antivirus programs flag WinDivert itself, because other tools use it too. T
 - Set **DPI method** to Auto and **Secure DNS** to something other than Off.
 - Some blocks are on the server's address. No method helps there.
 - Run the connection test. When a site opens under **DNS only** but not under **DNS + DPI**, or the other way round, that tells which part helps.
-- Send a full diagnostics report: it shows which methods work on your provider.
+- Run **Network → Scan**: it shows side by side what each method opens on your line.
+- Send a report (**Test → Send report**): it shows which methods work on your provider.
 
 ## Connected, but a site still does not open
 Open **Advanced → Sites**: each site shows how it did.

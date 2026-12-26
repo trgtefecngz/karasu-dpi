@@ -10,16 +10,15 @@
 # Scenarios (all `--cli --auto --sim-block discord.com ...`, the CLI stops itself with --run-ms):
 #   a. first-segment from the start: Active with a strategy within 90 s.
 #   d. (runs right after a) the cache is kept: Active again, no slower, cached strategy tried first.
-#   b. first-segment, switched to strict after Active: a different strategy within 120 s..
-#   c. switched to strict-drop after Active (see the note in the report): a different strategy within 120 s; FAIL "not meaningful" when the chosen strategy survives strict-drop.
+#   b. first-segment, switched to field-no-ttl after Active: a new method (overlap) within 120 s.
+#   c. switched to field-no-decoys after Active: overlap-reversed within 120 s; FAIL "not meaningful" when the chosen strategy survives.
 #
 # Scenarios a-d run as the app's default: `--mode targeted --dns cloudflare` (secure DNS, so the DNS interceptor teaches the engine
 # the target IPs), and the Windows DNS cache is flushed right before each start (cached names never reach the interceptor).
 # Auto judges a host by a normal TLS probe AND a browser-sized (1.7 KB, name in segment 2) hello. The strategy chosen
-# first under first-segment is split-sni; `strict` defeats it (its first piece is a hello fragment), so the reselect is needed,
-# and the next candidate, disorder, passes strict. This chain is pinned offline by the sim test
-# targeted_known_ip_chain_first_segment_then_strict (small and large hello, strict and strict-drop). Without a known target IP the
-# engine would leave segment 1 of the large hello alone and `strict` (which blocks any hello fragment) would block it.
+# first under first-segment is a decoy (fake-ttl-split, or fake-ttl on Superonline); the boxes of b and c notice every known
+# decoy and put cut hellos together, so the search goes on to the new methods. The chain is pinned offline by
+# src/sim/recover_test.rs.
 #   e. no simulator: outcome NotBlocked, example.com opens.
 #   f. after everything stopped: discord.com and example.com open with no engine.
 # Real traffic: a background loop runs `curl.exe https://discord.com` every 2 s (a new connection each time);
@@ -270,17 +269,11 @@ try {
         Add-Summary 'd. cache: tried first, not slower' 'cached strategy tried first, Active no later than run a' $txt ($cached.Success -and $faster -and $dClean -and $dAct.Strategy -eq $aAct.Strategy)
     } else { Add-Summary 'd. cache: tried first, not slower' 'cached strategy tried first' 'a run was never Active' $false }
 
-    # b. strict after Active
-    Test-Switch 'b' 'strict'
+    # b. a DPI that notices low TTLs and bad checksums after Active: no known method opens it
+    Test-Switch 'b' 'field-no-ttl'
 
-    # c. drop. `drop` uses the same first-segment rule as before, so it cannot defeat a strategy that was
-    # chosen under first-segment (unit-tested: drop defeats exactly what first-segment defeats; only the
-    # symptom differs, no RST). To make the scenario meaningful it is combined with strict: strict-drop.
-    Add-Line ''
-    Add-Line '=== c. note ==='
-    Add-Line '    `drop` decides on the same first segment as first-segment, so it cannot defeat the strategy chosen in first-segment mode.'
-    Add-Line '    Scenario c therefore switches to `strict-drop` (strict rule, silent drop, retransmits dropped too).'
-    Test-Switch 'c' 'strict-drop'
+    # c. a DPI that falls for no decoy at all
+    Test-Switch 'c' 'field-no-decoys'
 
     # e. no simulator
     Remove-Cache

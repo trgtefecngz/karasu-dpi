@@ -41,6 +41,17 @@
 //!   a strategy that works there works here (only the failure symptoms differ).
 //! * `strict-drop`: `strict` rule with the `drop` action.
 //!
+//! The modes above are guesses made before anybody had reported. The ones below follow the reports
+//! and what may come next. All of them put the stream together and believe the first complete hello
+//! ([`field`]); a blocked connection gets an RST.
+//! * `field-plain`: as Türk Telekom: any decoy is believed, cutting alone does not help.
+//! * `field-superonline`: a broken checksum is noticed; a connection whose first piece is very
+//!   short is given up.
+//! * `field-no-ttl`: checksums, and packets with a low TTL are noticed: the known methods fail.
+//! * `field-window`: checksums, and packets from before the start of the stream are noticed.
+//! * `field-no-decoys`: all of that together.
+//! * `field-first-record`: all of that, but it reads the first TLS record only.
+//!
 //! # Priority and the RST path
 //! The inspecting handle is opened at priority -100. From the WinDivert documentation:
 //! "Packets are diverted to higher priority handles before lower priority handles." and
@@ -59,6 +70,20 @@
 //!
 //! The filter also lets SYNs through (the plan filter had only payload segments) because the
 //! flow reset on SYN needs to see them.
+
+pub mod field;
+#[cfg(test)]
+mod dpi_test;
+#[cfg(test)]
+mod field_test;
+#[cfg(test)]
+pub mod server;
+#[cfg(test)]
+mod trick_test;
+#[cfg(test)]
+mod record_trial;
+#[cfg(test)]
+mod recover_test;
 
 use crate::engine::inject::{self, fold, sum_words};
 use crate::engine::runtime::{
@@ -104,15 +129,28 @@ pub enum SimMode {
     Drop,
     /// `Strict` rule, silent drop of the flow.
     StrictDrop,
+    /// See [`field::PLAIN`] and its neighbours.
+    FieldPlain,
+    FieldSuperonline,
+    FieldNoTtl,
+    FieldWindow,
+    FieldNoDecoys,
+    FieldFirstRecord,
 }
 
 impl SimMode {
-    pub const ALL: [SimMode; 5] = [
+    pub const ALL: [SimMode; 11] = [
         SimMode::FirstSegment,
         SimMode::AnySegment,
         SimMode::Strict,
         SimMode::Drop,
         SimMode::StrictDrop,
+        SimMode::FieldPlain,
+        SimMode::FieldSuperonline,
+        SimMode::FieldNoTtl,
+        SimMode::FieldWindow,
+        SimMode::FieldNoDecoys,
+        SimMode::FieldFirstRecord,
     ];
 
     pub fn name(self) -> &'static str {
@@ -122,7 +160,26 @@ impl SimMode {
             SimMode::Strict => "strict",
             SimMode::Drop => "drop",
             SimMode::StrictDrop => "strict-drop",
+            SimMode::FieldPlain => "field-plain",
+            SimMode::FieldSuperonline => "field-superonline",
+            SimMode::FieldNoTtl => "field-no-ttl",
+            SimMode::FieldWindow => "field-window",
+            SimMode::FieldNoDecoys => "field-no-decoys",
+            SimMode::FieldFirstRecord => "field-first-record",
         }
+    }
+
+    /// The rules of the modes that put the stream together.
+    pub fn field(self) -> Option<field::Rules> {
+        Some(match self {
+            SimMode::FieldPlain => field::PLAIN,
+            SimMode::FieldSuperonline => field::SUPERONLINE,
+            SimMode::FieldNoTtl => field::NO_LOW_TTL,
+            SimMode::FieldWindow => field::WINDOW,
+            SimMode::FieldNoDecoys => field::NO_DECOYS,
+            SimMode::FieldFirstRecord => field::FIRST_RECORD,
+            _ => return None,
+        })
     }
 
     fn strict(self) -> bool {
@@ -140,6 +197,12 @@ impl SimMode {
             SimMode::Drop => 2,
             SimMode::StrictDrop => 3,
             SimMode::AnySegment => 4,
+            SimMode::FieldPlain => 5,
+            SimMode::FieldSuperonline => 6,
+            SimMode::FieldNoTtl => 7,
+            SimMode::FieldWindow => 8,
+            SimMode::FieldNoDecoys => 9,
+            SimMode::FieldFirstRecord => 10,
         }
     }
 
@@ -149,6 +212,12 @@ impl SimMode {
             2 => SimMode::Drop,
             3 => SimMode::StrictDrop,
             4 => SimMode::AnySegment,
+            5 => SimMode::FieldPlain,
+            6 => SimMode::FieldSuperonline,
+            7 => SimMode::FieldNoTtl,
+            8 => SimMode::FieldWindow,
+            9 => SimMode::FieldNoDecoys,
+            10 => SimMode::FieldFirstRecord,
             _ => SimMode::FirstSegment,
         }
     }
@@ -168,7 +237,8 @@ impl FromStr for SimMode {
             .into_iter()
             .find(|m| m.name() == s.trim().to_ascii_lowercase())
             .ok_or_else(|| {
-                format!("unknown simulator mode `{s}` (first-segment, any-segment, strict, drop, strict-drop)")
+                let known = SimMode::ALL.map(SimMode::name).join(", ");
+                format!("unknown simulator mode `{s}` ({known})")
             })
     }
 }
@@ -433,6 +503,8 @@ impl BlockTrace {
 struct Flows {
     state: LruCache<FlowKey, FlowState>,
     trace: LruCache<FlowKey, FlowTrace>,
+    /// Connections seen by a mode that puts the stream together.
+    field: LruCache<FlowKey, field::Flow>,
     last_block: Option<BlockTrace>,
 }
 
@@ -442,6 +514,7 @@ impl Flows {
         Flows {
             state: LruCache::new(cap),
             trace: LruCache::new(cap),
+            field: LruCache::new(cap),
             last_block: None,
         }
     }
@@ -469,8 +542,15 @@ impl Flows {
         (rel, earlier)
     }
 
-    /// Decide for one outbound packet.
+    /// [`Flows::decide_at`] for a packet whose checksum is where it belongs.
+    #[cfg(test)]
     fn decide(&mut self, pkt: &[u8], blocked: &[String], mode: SimMode) -> Verdict {
+        self.decide_at(pkt, blocked, mode, true)
+    }
+
+    /// Decide for one outbound packet. `sum_set`: the checksum is already in the packet (else the
+    /// network card puts it there later, and it will be right).
+    fn decide_at(&mut self, pkt: &[u8], blocked: &[String], mode: SimMode, sum_set: bool) -> Verdict {
         self.last_block = None;
         let Ok(v) = inject::view(pkt) else {
             return Verdict::Allow;
@@ -479,10 +559,27 @@ impl Flows {
         if v.is_syn() {
             self.state.pop(&key);
             self.trace.pop(&key);
+            self.field.pop(&key);
+            if let Some(rules) = mode.field() {
+                self.field.put(key, field::Flow::new(rules, v.seq.wrapping_add(1)));
+            }
             return Verdict::Allow;
         }
         if v.payload.is_empty() {
             return Verdict::Allow;
+        }
+        if let Some(rules) = mode.field() {
+            if !self.field.contains(&key) {
+                self.field.put(key, field::Flow::new(rules, v.seq));
+            }
+            let Some(flow) = self.field.get_mut(&key) else {
+                return Verdict::Allow;
+            };
+            let sum_ok = !sum_set || inject::checksum_ok(pkt);
+            return match flow.packet(&v, sum_ok, &|host| host_blocked(host, blocked)) {
+                field::Seen::Listed => Verdict::Block,
+                field::Seen::Nothing => Verdict::Allow,
+            };
         }
         let state = self.state.get(&key).copied();
         match state {
@@ -718,7 +815,7 @@ fn run_loop(shared: Arc<Shared>, blocked: Vec<String>) {
         let verdict = if shared.stop.load(Ordering::Acquire) {
             Verdict::Allow
         } else {
-            catch_unwind(AssertUnwindSafe(|| flows.decide(data, &blocked, mode))).unwrap_or_else(
+            catch_unwind(AssertUnwindSafe(|| flows.decide_at(data, &blocked, mode, addr.tcpchecksum()))).unwrap_or_else(
                 |_| {
                     flows = Flows::new();
                     Verdict::Allow

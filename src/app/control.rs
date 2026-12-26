@@ -16,10 +16,12 @@ use crate::config::{Config, DnsChoice, IspChoice, Mode, NetworkSettings, Prefere
 use crate::diag;
 use crate::engine::StrategyId;
 use crate::health::DnsSeen;
+use crate::method_scan::{self, MethodScan};
 use crate::net::netid::{Link, LinkKind};
 use crate::platform::autostart::NotInstalled;
 use crate::scan::Found;
 use crate::sites::{self, Site, SiteId};
+use crate::speed::{self, Speed};
 use crate::targets::SuffixSet;
 use anyhow::Result;
 use std::collections::{HashSet, VecDeque};
@@ -48,17 +50,46 @@ type Compare = dyn Fn(
         &mut dyn FnMut(Stage, &Comparison),
     ) -> Option<Comparison>
     + Send;
-type RunDiag = dyn Fn(&Config, Option<DnsSeen>, Arc<AtomicBool>, OnProgress<'_>) -> Result<PathBuf> + Send;
+type ScanMethods =
+    dyn Fn(&Config, &AtomicBool, &mut dyn FnMut(method_scan::Step, &MethodScan)) -> Option<MethodScan> + Send;
+type Measure = dyn Fn(
+        &Config,
+        Option<StrategyId>,
+        &[&'static speed::Server],
+        &AtomicBool,
+        &mut dyn FnMut(speed::Step, &Speed),
+    ) -> Option<Speed>
+    + Send;
+type SpeedServers = dyn Fn(&AtomicBool) -> Option<Vec<&'static speed::Server>> + Send;
+type RunDiag = dyn Fn(&Config, Before, Arc<AtomicBool>, OnProgress<'_>) -> Result<PathBuf> + Send;
+
+/// What a report tells about the time before it.
+#[derive(Default)]
+pub struct Before {
+    /// What Secure DNS saw while connected.
+    pub dns: Option<DnsSeen>,
+    pub scan: Option<Arc<MethodScan>>,
+    pub speed: Option<Arc<Speed>>,
+}
 
 /// What the worker needs from the outside: the real machine, or the preview's fakes.
 pub struct Backend {
     /// Dependencies and target list for a new supervisor.
     pub start: Box<StartDeps>,
-    /// Write a diagnostics report, with what Secure DNS saw while connected; must return soon
-    /// after the flag is raised.
+    /// Write a diagnostics report; must return soon after the flag is raised.
     pub diag: Box<RunDiag>,
     /// The connection test with the method that was in use, if any. `None` when the flag was raised.
     pub compare: Box<Compare>,
+    /// Try every method on the enabled sites. `None` when the flag was raised.
+    pub scan_methods: Box<ScanMethods>,
+    /// Is "Measure my Internet" part of this build? See [`speed::OFFERED`].
+    pub speed_offered: bool,
+    /// Which measuring servers may be contacted now. Asked at each start of a measurement, while the
+    /// connection is still as it was. May take some seconds; `None` when the flag was raised.
+    pub speed_servers: Box<SpeedServers>,
+    /// "Measure my Internet" with one of these servers and the method that was in use, if any. `None`
+    /// when the flag was raised.
+    pub measure: Box<Measure>,
     /// Ask a site which other addresses belong to it. May take some seconds.
     pub scan: Arc<Scan>,
     /// The network the PC is on, from local tables only.
@@ -110,6 +141,10 @@ pub enum Cmd {
     Discard,
     /// Compare the connection without the app, with Secure DNS, and with the method as well.
     Test,
+    /// Try every method and show what each opens.
+    ScanMethods,
+    /// Measure speed, delay and lost tries without the app and with it.
+    Measure,
     /// Write the full diagnostics report.
     Diagnose,
     Exit,
@@ -129,6 +164,10 @@ pub enum Phase {
     Diag { step: usize, total: usize },
     /// The connection test is at this stage.
     Testing(Stage),
+    /// The methods are being tried.
+    Scanning(method_scan::Step),
+    /// The Internet is being measured.
+    Measuring(speed::Step),
 }
 
 /// A one-line message from the last action, shown until the next command.
@@ -136,6 +175,16 @@ pub enum Phase {
 pub enum Note {
     TestDone,
     TestCancelled,
+    ScanDone,
+    ScanCancelled,
+    /// It ended before everything was measured; the page says why.
+    ScanStopped,
+    MeasureDone,
+    MeasureCancelled,
+    /// It ended before both sides were measured; the page says why.
+    MeasureStopped,
+    /// Every measuring server has been stopped; nothing was contacted.
+    MeasureOff,
     ReportSaved,
     ReportCancelled,
     ReportFailed(String),
@@ -155,6 +204,8 @@ pub enum Note {
     ProfileRefused(&'static str),
     /// Connected again with this many changes.
     Applied(usize),
+    /// The user connected and a method is at work: connections made before stay blocked.
+    Reopen,
 }
 
 /// The changes that wait for [`Cmd::Apply`].
@@ -240,6 +291,12 @@ pub struct View {
     /// The last connection test; while one runs, what it has found so far. Gone when a choice
     /// changed that it depends on.
     pub comparison: Option<Arc<Comparison>>,
+    /// The last Scan; while one runs, what it has found so far. It stays when the method changes,
+    /// and goes when the sites, the mode, Secure DNS or the network do.
+    pub method_scan: Option<Arc<MethodScan>>,
+    /// The last "Measure my Internet"; while it runs, what it has found so far. Gone with the
+    /// settings and the network it was made with.
+    pub speed: Option<Arc<Speed>>,
     pub note: Option<Note>,
     /// Goes up with every note, so the same one twice is news twice.
     pub note_count: u32,
@@ -289,6 +346,7 @@ pub struct Controller {
     tx: mpsc::Sender<Request>,
     /// The flags of the last test or report that was asked for.
     job: Mutex<Option<Arc<JobFlags>>>,
+    speed_offered: bool,
 }
 
 #[derive(Default)]
@@ -322,6 +380,8 @@ enum Request {
 enum Job {
     Report,
     Test,
+    Scan,
+    Measure,
 }
 
 impl Controller {
@@ -348,10 +408,15 @@ impl Controller {
             applied: None,
             keep_sites: None,
             applying: None,
+            remind: false,
             job: None,
+            speed_servers: None,
             last_method: None,
             last_dns: None,
             comparison: None,
+            method_scan: None,
+            speed: None,
+            network_looked: None,
             phase: Phase::Off,
             note: None,
             note_count: 0,
@@ -366,6 +431,7 @@ impl Controller {
             autostart_silent: 0,
             autostart_taken: 0,
         };
+        let speed_offered = worker.backend.speed_offered;
         std::thread::Builder::new()
             .name("karasu-control".into())
             .spawn(move || {
@@ -375,7 +441,7 @@ impl Controller {
                     on_crash(Event::Crashed);
                 }
             })?;
-        Ok(Controller { tx, job: Mutex::new(None) })
+        Ok(Controller { tx, job: Mutex::new(None), speed_offered })
     }
 
     /// Returns false when the worker is gone (it crashed); its engine is stopped then.
@@ -387,7 +453,9 @@ impl Controller {
         // Each request has its own flags. A new test cannot clear an older cancellation.
         let mut current = self.job.lock().unwrap_or_else(PoisonError::into_inner);
         let request = match cmd {
-            Cmd::Diagnose | Cmd::Test => {
+            // Not part of this build: nothing happens.
+            Cmd::Measure if !self.speed_offered => return true,
+            Cmd::Diagnose | Cmd::Test | Cmd::ScanMethods | Cmd::Measure => {
                 let busy = |j: &Arc<JobFlags>| {
                     !j.done.load(Ordering::SeqCst) && !j.cancel.load(Ordering::SeqCst)
                 };
@@ -396,7 +464,13 @@ impl Controller {
                 }
                 let flags = Arc::new(JobFlags::default());
                 *current = Some(Arc::clone(&flags));
-                Request::Job(if cmd == Cmd::Test { Job::Test } else { Job::Report }, Ticket(flags))
+                let job = match cmd {
+                    Cmd::Test => Job::Test,
+                    Cmd::ScanMethods => Job::Scan,
+                    Cmd::Measure => Job::Measure,
+                    _ => Job::Report,
+                };
+                Request::Job(job, Ticket(flags))
             }
             Cmd::Exit => {
                 if let Some(job) = current.as_ref() {
@@ -427,6 +501,8 @@ impl Job {
         match self {
             Job::Report => Note::ReportCancelled,
             Job::Test => Note::TestCancelled,
+            Job::Scan => Note::ScanCancelled,
+            Job::Measure => Note::MeasureCancelled,
         }
     }
 }
@@ -462,13 +538,23 @@ struct Worker {
     keep_sites: Option<Vec<Site>>,
     /// That many changes are being applied.
     applying: Option<usize>,
+    /// The user pressed Connect, and [`Note::Reopen`] was not said for it yet.
+    remind: bool,
     /// A test or a report was asked for.
     job: Option<(Job, Ticket)>,
+    /// The servers the measurement that was asked for may use.
+    speed_servers: Option<Vec<&'static speed::Server>>,
     /// The method that was in use when the engine was stopped for a job.
     last_method: Option<StrategyId>,
     /// What Secure DNS saw in the last connection.
     last_dns: Option<DnsSeen>,
     comparison: Option<Arc<Comparison>>,
+    /// The last Scan, the settings it was made with, and the network.
+    method_scan: Option<(Arc<MethodScan>, Config, Option<Link>)>,
+    /// The last measurement of the Internet, in the same way.
+    speed: Option<(Arc<Speed>, Config, Option<Link>)>,
+    /// When the network was last held against that of the Scan and the measurement.
+    network_looked: Option<Instant>,
     /// What to show while there is no supervisor.
     phase: Phase,
     note: Option<Note>,
@@ -502,10 +588,15 @@ impl Worker {
         loop {
             self.detach_offline();
             self.report_applied();
+            self.remind_to_reopen();
             if self.autostart_unknown.is_some_and(|t| t.elapsed() >= self.backend.network_poll) {
                 self.ask_autostart();
             }
             self.follow_network();
+            if self.network_looked.is_none_or(|t| t.elapsed() >= self.backend.network_poll) {
+                self.network_looked = Some(Instant::now());
+                self.forget_results_of_another_network();
+            }
             self.scan_sites();
             self.refresh();
             let first = if self.pending() {
@@ -516,7 +607,7 @@ impl Worker {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => Some(Request::Command(Cmd::Exit)),
                 }
-            } else if self.cfg.auto_profile || self.autostart_unknown.is_some() {
+            } else if self.cfg.auto_profile || self.autostart_unknown.is_some() || self.method_scan.is_some() || self.speed.is_some() {
                 match rx.recv_timeout(self.backend.network_poll) {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     c => Some(c.unwrap_or(Request::Command(Cmd::Exit))),
@@ -535,6 +626,8 @@ impl Worker {
                     Request::Job(job, ticket) => {
                         self.note = None;
                         self.job = Some((job, ticket));
+                        // Each measurement asks anew.
+                        self.speed_servers = None;
                     }
                 }
             }
@@ -686,6 +779,22 @@ impl Worker {
         self.applying = None;
     }
 
+    /// Once for each Connect, when a method is at work. Not when the app connects again by itself.
+    fn remind_to_reopen(&mut self) {
+        if !self.remind {
+            return;
+        }
+        match self.sup.as_ref().map(|s| s.status().state) {
+            _ if !self.want => self.remind = false,
+            Some(State::Active) => {
+                self.remind = false;
+                self.say(Note::Reopen);
+            }
+            Some(State::NotBlocked) => self.remind = false,
+            _ => {}
+        }
+    }
+
     fn say(&mut self, note: Note) {
         self.note = Some(note);
         self.note_count = self.note_count.wrapping_add(1);
@@ -765,6 +874,7 @@ impl Worker {
         match cmd {
             Cmd::Connect => {
                 self.detach_offline();
+                self.remind |= !self.want;
                 self.want = true;
             }
             Cmd::Disconnect => self.want = false,
@@ -848,7 +958,7 @@ impl Worker {
                 }
                 self.autostart_taken = self.autostart_taken.wrapping_add(1);
             }
-            Cmd::Diagnose | Cmd::Test => unreachable!("these requests carry a cancellation flag"),
+            Cmd::Diagnose | Cmd::Test | Cmd::ScanMethods | Cmd::Measure => unreachable!("these requests carry a cancellation flag"),
             Cmd::Exit => {} // handled by `run`
         }
     }
@@ -990,6 +1100,9 @@ impl Worker {
             // The connection may have been lost since the last look.
             self.detach_offline();
         }
+        if matches!(self.job, Some((Job::Measure, _))) && self.speed_servers.is_none() {
+            self.ask_speed_servers();
+        }
         if self.sup.is_some() {
             if self.job.is_some() || self.restart || !self.want {
                 self.stop(self.want && self.job.is_none());
@@ -1004,6 +1117,8 @@ impl Worker {
             match job {
                 Job::Report => self.run_diag(&ticket.0.cancel),
                 Job::Test => self.run_test(&ticket.0.cancel),
+                Job::Scan => self.run_scan(&ticket.0.cancel),
+                Job::Measure => self.run_measure(&ticket.0.cancel),
             }
             // Before the panel hears that it is over and offers the buttons again.
             drop(ticket);
@@ -1038,12 +1153,44 @@ impl Worker {
             cfg.strategy,
             cfg.dns != DnsChoice::Off
         );
+        self.forget_results_of_another_network();
         let (deps, targets) = (self.backend.start)(&cfg);
         self.sup = Some(Supervisor::start(deps, cfg.clone(), targets));
         self.applied = Some(cfg);
         // The list may have been edited on the way here.
         self.go_live();
         self.phase = Phase::Off;
+    }
+
+    /// Before the engine is stopped for a measurement: which servers may it contact? The connection
+    /// is left as it is meanwhile, and stays so when there is none or the user cancels.
+    fn ask_speed_servers(&mut self) {
+        let Some((_, ticket)) = &self.job else { return };
+        let cancel = Arc::clone(&ticket.0.cancel);
+        let base = self.view();
+        (self.on_event)(Event::Changed(Box::new(View { phase: Phase::Measuring(speed::FIRST), speed: None, ..base })));
+        self.shown = None;
+        let servers = (self.backend.speed_servers)(&cancel);
+        let cancelled = cancel.load(Ordering::SeqCst);
+        match servers {
+            Some(servers) if !cancelled && !servers.is_empty() => {
+                self.speed_servers = Some(servers);
+                return;
+            }
+            Some(_) if !cancelled => {
+                tracing::info!("measuring the Internet is switched off by the stop list");
+                let cfg = self.in_use().clone();
+                let link = (self.backend.network)();
+                self.speed = Some((Arc::new(Speed::switched_off(cfg.mode)), cfg, link));
+                self.say(Note::MeasureOff);
+            }
+            _ => {
+                tracing::info!("measuring the Internet was cancelled");
+                self.say(Note::MeasureCancelled);
+            }
+        }
+        // Before the panel hears that it is over.
+        self.job = None;
     }
 
     /// Blocks until the engine has stopped (the supervisor has its own time limits).
@@ -1056,6 +1203,8 @@ impl Worker {
             self.phase = match self.job {
                 // The test can be cancelled from here on.
                 Some((Job::Test, _)) => Phase::Testing(Stage::PassThrough),
+                Some((Job::Scan, _)) => Phase::Scanning(method_scan::FIRST),
+                Some((Job::Measure, _)) => Phase::Measuring(speed::FIRST),
                 _ => Phase::Stopping { restart },
             };
             self.refresh();
@@ -1097,8 +1246,93 @@ impl Worker {
         }
     }
 
+    /// Blocks until the Scan has ended. It changes no choice.
+    fn run_scan(&mut self, cancel: &AtomicBool) {
+        let base = self.view();
+        let on_event = &self.on_event;
+        let mut progress = |step: method_scan::Step, so_far: &MethodScan| {
+            on_event(Event::Changed(Box::new(View {
+                phase: Phase::Scanning(step),
+                method_scan: Some(Arc::new(so_far.clone())),
+                ..base.clone()
+            })));
+        };
+        let cfg = self.in_use().clone();
+        let link = (self.backend.network)();
+        match (self.backend.scan_methods)(&cfg, cancel, &mut progress) {
+            Some(scan) => {
+                tracing::info!("scan of the methods finished: {}", scan.log_line());
+                let done = scan.end == method_scan::End::Done;
+                self.method_scan = Some((Arc::new(scan), cfg, link));
+                self.say(if done { Note::ScanDone } else { Note::ScanStopped });
+            }
+            None => {
+                tracing::info!("scan of the methods cancelled");
+                self.say(Note::ScanCancelled);
+            }
+        }
+    }
+
+    /// Blocks until the Internet has been measured. It changes no choice.
+    fn run_measure(&mut self, cancel: &AtomicBool) {
+        let base = self.view();
+        let on_event = &self.on_event;
+        let mut progress = |step: speed::Step, so_far: &Speed| {
+            on_event(Event::Changed(Box::new(View {
+                phase: Phase::Measuring(step),
+                speed: Some(Arc::new(so_far.clone())),
+                ..base.clone()
+            })));
+        };
+        let cfg = self.in_use().clone();
+        let link = (self.backend.network)();
+        let servers = self.speed_servers.take().unwrap_or_default();
+        match (self.backend.measure)(&cfg, self.last_method, &servers, cancel, &mut progress) {
+            Some(speed) => {
+                tracing::info!("the Internet was measured: {}", speed.log_line());
+                let done = speed.end == speed::End::Done;
+                self.speed = Some((Arc::new(speed), cfg, link));
+                self.say(if done { Note::MeasureDone } else { Note::MeasureStopped });
+            }
+            None => {
+                tracing::info!("measuring the Internet was cancelled");
+                self.say(Note::MeasureCancelled);
+            }
+        }
+    }
+
+    /// The last measurement, if it was made with the settings of now. The sites do not count: the
+    /// server it was made with is none of them.
+    fn valid_speed(&self) -> Option<Arc<Speed>> {
+        let (speed, made_with, _) = self.speed.as_ref()?;
+        let now = self.in_use();
+        let same = made_with.mode == now.mode && made_with.dns == now.dns && made_with.strategy == now.strategy;
+        same.then(|| Arc::clone(speed))
+    }
+
+    /// The last Scan, if it was made with the settings of now. The method does not count: choosing one
+    /// is what the Scan is for.
+    fn valid_scan(&self) -> Option<Arc<MethodScan>> {
+        let (scan, made_with, _) = self.method_scan.as_ref()?;
+        let now = self.in_use();
+        let same = made_with.mode == now.mode && made_with.dns == now.dns && sites::exam(made_with) == sites::exam(now);
+        same.then(|| Arc::clone(scan))
+    }
+
+    fn forget_results_of_another_network(&mut self) {
+        if self.method_scan.is_none() && self.speed.is_none() {
+            return;
+        }
+        let Some(now) = (self.backend.network)() else { return };
+        // One that was not known then may be any.
+        let other = |then: &Option<Link>| then.as_ref().is_none_or(|then| now.id != then.id);
+        self.method_scan.take_if(|(_, _, then)| other(then));
+        self.speed.take_if(|(_, _, then)| other(then));
+    }
+
     fn run_diag(&mut self, cancel: &Arc<AtomicBool>) {
         self.phase = Phase::Diag { step: 0, total: 1 };
+        self.forget_results_of_another_network();
         self.refresh();
         // Only the progress changes meanwhile, so the views are built from a copy.
         let base = self.view();
@@ -1112,7 +1346,8 @@ impl Worker {
                 ..base.clone()
             })));
         };
-        let result = (self.backend.diag)(self.in_use(), self.last_dns, cancel.clone(), &mut progress);
+        let before = Before { dns: self.last_dns, scan: self.valid_scan(), speed: self.valid_speed() };
+        let result = (self.backend.diag)(self.in_use(), before, cancel.clone(), &mut progress);
         if cancel.load(Ordering::SeqCst) {
             self.say(Note::ReportCancelled);
             tracing::info!("diagnostics cancelled");
@@ -1167,6 +1402,8 @@ impl Worker {
                 Supervisor::runtime_status,
             ),
             comparison: self.comparison.clone(),
+            method_scan: self.valid_scan(),
+            speed: self.valid_speed(),
             note: self.note.clone(),
             note_count: self.note_count,
             profiles: self.cfg.profiles.iter().map(|p| p.name.clone()).collect(),
@@ -1232,10 +1469,15 @@ mod tests {
     }
 
     fn rig(setup: impl FnOnce(&mut WorldState)) -> Rig {
+        rig_of(setup, |_| {})
+    }
+
+    fn rig_of(setup: impl FnOnce(&mut WorldState), change: impl FnOnce(&mut Backend)) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let world = World::new(Duration::ZERO);
         world.edit(setup);
-        let backend = world.backend(dir.path());
+        let mut backend = world.backend(dir.path());
+        change(&mut backend);
         let config = backend.config_path.clone();
         let (tx, rx) = mpsc::channel();
         let ctl = Controller::start(backend, move |e| {
@@ -1299,6 +1541,49 @@ mod tests {
         r.ctl.send(Cmd::Disconnect);
         r.until_phase(Phase::Off);
         assert_eq!(r.world.engines(), 0);
+    }
+
+    #[test]
+    fn after_connect_it_is_said_once_that_programs_may_need_to_be_opened_again() {
+        let r = rig(|_| {});
+        // How often it was said until the event that is waited for.
+        let count = |last: &mut dyn FnMut(&View) -> bool| {
+            let mut said = Vec::new();
+            r.until("the end of this part", |e| match e {
+                Event::Changed(v) => {
+                    if v.note == Some(Note::Reopen) && said.last() != Some(&v.note_count) {
+                        said.push(v.note_count);
+                    }
+                    last(v)
+                }
+                _ => false,
+            });
+            said.len()
+        };
+        r.ctl.send(Cmd::Connect);
+        assert_eq!(count(&mut |v| v.note == Some(Note::Reopen)), 1);
+        // Not after changes, a test or a scan: the user knows by then.
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::Apply);
+        assert_eq!(count(&mut |v| v.note == Some(Note::Applied(1))), 0);
+        r.ctl.send(Cmd::Test);
+        assert_eq!(count(&mut |v| v.note == Some(Note::TestDone)), 0);
+        assert_eq!(count(&mut |v| v.phase == Phase::On(State::Active)), 0);
+        r.ctl.send(Cmd::Disconnect);
+        assert_eq!(count(&mut |v| v.phase == Phase::Off), 0);
+        // The next Connect is a new one.
+        r.ctl.send(Cmd::Connect);
+        assert_eq!(count(&mut |v| v.note == Some(Note::Reopen)), 1);
+    }
+
+    #[test]
+    fn without_a_method_nothing_needs_to_be_opened_again() {
+        let r = rig(|w| w.blocked = false);
+        r.ctl.send(Cmd::Connect);
+        assert_eq!(r.until_phase(Phase::On(State::NotBlocked)).note, None);
+        r.ctl.send(Cmd::SetTheme(ThemeChoice::Paper));
+        let v = r.until("the theme", |e| matches!(e, Event::Changed(v) if v.preferences.theme == ThemeChoice::Paper));
+        assert!(matches!(v, Event::Changed(v) if v.note.is_none()));
     }
 
     #[test]
@@ -1688,6 +1973,309 @@ mod tests {
     }
 
     /// Otherwise a look at the connection would change it.
+    fn scan_done(r: &Rig) -> View {
+        match r.until("the end of the scan", |e| {
+            matches!(e, Event::Changed(v) if v.method_scan.is_some() && matches!(v.note, Some(Note::ScanDone | Note::ScanStopped)))
+        }) {
+            Event::Changed(v) => *v,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_scan_changes_nothing_and_the_connection_comes_back() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Connect);
+        let before = r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::ScanMethods);
+        r.until("the scan", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Scanning(_))));
+        let v = scan_done(&r);
+        assert_eq!((v.network, v.waiting.count()), (before.network, 0));
+        assert_eq!(v.method_scan.unwrap().best(), Some(StrategyId::Disorder));
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.strategy, r.world.engines()), (before.strategy, 1));
+
+        // "Use" is a choice like any other: it waits for Apply, and the result stays to choose from.
+        r.ctl.send(Cmd::SetMethod(StrategyChoice::Manual(StrategyId::Disorder)));
+        assert!(r.until_waiting(1).method_scan.is_some());
+        r.ctl.send(Cmd::Apply);
+        r.until("the new connection", |e| {
+            matches!(e, Event::Changed(v) if v.note == Some(Note::Applied(1)) && v.method_scan.is_some())
+        });
+        // Other sites, another DNS or mode: it was not made for those.
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        assert!(r.until_waiting(1).method_scan.is_some(), "not in use yet");
+        r.ctl.send(Cmd::Apply);
+        r.until("no old result", |e| matches!(e, Event::Changed(v) if v.network.mode == Mode::General && v.method_scan.is_none()));
+    }
+
+    #[test]
+    fn a_cancelled_scan_brings_the_connection_back() {
+        let r = rig(|w| w.probe_time = Duration::from_millis(30));
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::ScanMethods);
+        r.until("a method", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Scanning(s) if s.step > 4)));
+        // A click on "Scan" again changes nothing.
+        r.ctl.send(Cmd::ScanMethods);
+        r.ctl.cancel_diag();
+        let v = r.until("the end", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::ScanCancelled)));
+        assert!(matches!(v, Event::Changed(v) if v.method_scan.is_none()));
+        r.until_phase(Phase::On(State::Active));
+        assert_eq!(r.world.engines(), 1);
+    }
+
+    #[test]
+    fn exit_ends_a_scan_at_once() {
+        let r = rig(|w| w.probe_time = Duration::from_millis(500));
+        r.ctl.send(Cmd::ScanMethods);
+        r.until("the scan", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Scanning(s) if s.step > 1)));
+        let start = Instant::now();
+        r.ctl.send(Cmd::Exit);
+        r.until("the end", |e| *e == Event::Stopped);
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert_eq!(r.world.engines(), 0);
+    }
+
+    #[test]
+    fn a_profile_chosen_during_a_scan_is_used_after_it() {
+        let r = rig(|w| w.probe_time = Duration::from_millis(5));
+        r.ctl.send(Cmd::CreateProfile("Work".into()));
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        r.ctl.send(Cmd::SaveProfile);
+        r.ctl.send(Cmd::Connect);
+        r.until("Work, connected", |e| {
+            matches!(e, Event::Changed(v) if v.phase == Phase::On(State::Active) && v.network.mode == Mode::General)
+        });
+        r.ctl.send(Cmd::ScanMethods);
+        r.until("a method", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Scanning(s) if s.step > 4)));
+        r.ctl.send(Cmd::UseProfile("Default".into()));
+        // It ends undisturbed, and then the profile counts. Its result is about the other settings.
+        r.until("the end", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::ScanDone)));
+        r.until("Default, connected", |e| {
+            matches!(e, Event::Changed(v) if v.phase == Phase::On(State::Active)
+                && v.network.mode == Mode::Targeted && v.method_scan.is_none())
+        });
+        assert_eq!(r.world.engines(), 1);
+    }
+
+    #[test]
+    fn a_scan_on_a_line_that_goes_away_ends_and_the_app_waits_for_the_internet() {
+        let r = rig(|w| w.ends_at = Some(StrategyId::Overlap));
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::ScanMethods);
+        let v = scan_done(&r);
+        assert_eq!(v.method_scan.unwrap().end, crate::method_scan::End::LineLost);
+        r.until("waiting", |e| matches!(e, Event::Changed(v) if v.phase == Phase::On(State::Waiting)));
+        r.world.edit(|w| (w.offline, w.ends_at) = (false, None));
+        r.until_phase(Phase::On(State::Active));
+    }
+
+    #[test]
+    fn the_report_gets_the_last_scan_and_another_network_forgets_it() {
+        let r = rig(|w| w.link = Some(1));
+        r.ctl.send(Cmd::ScanMethods);
+        scan_done(&r);
+        let report = |r: &Rig| {
+            r.ctl.send(Cmd::Diagnose);
+            match r.until("the report", |e| matches!(e, Event::Report(_))) {
+                Event::Report(path) => std::fs::read_to_string(path).unwrap(),
+                _ => unreachable!(),
+            }
+        };
+        assert!(report(&r).contains("disorder"));
+        r.world.edit(|w| w.link = Some(2));
+        assert!(!report(&r).contains("disorder"));
+        // Also without a report or a connection in between.
+        r.ctl.send(Cmd::ScanMethods);
+        scan_done(&r);
+        r.world.edit(|w| w.link = Some(3));
+        r.until("nothing of the other network", |e| matches!(e, Event::Changed(v) if v.method_scan.is_none() && v.phase == Phase::Off));
+    }
+
+    fn measured(r: &Rig) -> View {
+        match r.until("the measurement", |e| {
+            matches!(e, Event::Changed(v) if matches!(v.note, Some(Note::MeasureDone | Note::MeasureStopped | Note::MeasureCancelled)))
+        }) {
+            Event::Changed(v) => *v,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_stopped_measurement_contacts_no_server_and_keeps_the_connection() {
+        let r = rig(|w| w.stop_list = Some("off".to_owned()));
+        // Without a connection it makes none.
+        r.ctl.send(Cmd::Measure);
+        let off = |r: &Rig| match r.until("switched off", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::MeasureOff))) {
+            Event::Changed(v) => *v,
+            _ => unreachable!(),
+        };
+        let v = off(&r);
+        assert_eq!((v.phase, r.world.starts(), r.world.finds().len()), (Phase::Off, 0, 0));
+        assert!(matches!(v.speed.unwrap().end, crate::speed::End::Off));
+
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::Measure);
+        // Up to the answer nothing is shown but the looking, and no stop of the connection.
+        let v = match r.until("switched off", |e| {
+            assert!(!matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Stopping { .. } | Phase::Off)), "{e:?}");
+            matches!(e, Event::Changed(v) if v.note == Some(Note::MeasureOff))
+        }) {
+            Event::Changed(v) => *v,
+            _ => unreachable!(),
+        };
+        assert_eq!(v.phase, Phase::On(State::Active));
+        assert_eq!((r.world.starts(), r.world.engines(), r.world.finds().len()), (1, 1, 0));
+        assert_eq!(r.world.list_reads(), 2);
+    }
+
+    #[test]
+    fn the_stop_list_is_read_only_when_a_measurement_is_started() {
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::Test);
+        r.until("the test", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::TestDone)));
+        r.ctl.send(Cmd::ScanMethods);
+        scan_done(&r);
+        assert_eq!(r.world.list_reads(), 0);
+        r.ctl.send(Cmd::Measure);
+        assert!(matches!(measured(&r).speed.unwrap().end, crate::speed::End::Done));
+        assert_eq!(r.world.list_reads(), 1);
+        // And each time anew: what was allowed a moment ago may be stopped now.
+        r.world.edit(|w| w.stop_list = Some("off".to_owned()));
+        let asked = r.world.finds().len();
+        r.ctl.send(Cmd::Measure);
+        r.until("switched off", |e| matches!(e, Event::Changed(v) if v.note == Some(Note::MeasureOff)));
+        assert_eq!((r.world.list_reads(), r.world.finds().len()), (2, asked));
+    }
+
+    #[test]
+    fn cancel_while_the_stop_list_is_read_is_quick_and_keeps_the_connection() {
+        let r = rig(|w| w.list_time = Duration::from_secs(30));
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        for cancel in [true, false] {
+            r.ctl.send(Cmd::Measure);
+            r.until("the looking", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Measuring(_))));
+            std::thread::sleep(Duration::from_millis(100));
+            let at = Instant::now();
+            if cancel {
+                r.ctl.cancel_diag();
+                let v = measured(&r);
+                assert_eq!((v.note, v.speed, v.phase), (Some(Note::MeasureCancelled), None, Phase::On(State::Active)));
+                assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+                assert_eq!((r.world.starts(), r.world.engines(), r.world.finds().len()), (1, 1, 0));
+            } else {
+                r.ctl.send(Cmd::Exit);
+                r.until("stopped", |e| *e == Event::Stopped);
+                assert!(at.elapsed() < Duration::from_secs(1), "{:?}", at.elapsed());
+                assert_eq!(r.world.engines(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_build_without_the_measurement_does_nothing_on_the_command() {
+        let r = rig_of(|_| {}, |b| b.speed_offered = false);
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::Measure);
+        // Whatever comes after it is taken as usual.
+        r.ctl.send(Cmd::Disconnect);
+        r.until("off", |e| {
+            assert!(!matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Measuring(_)) || v.speed.is_some()), "{e:?}");
+            matches!(e, Event::Changed(v) if v.phase == Phase::Off)
+        });
+        assert_eq!((r.world.list_reads(), r.world.finds().len(), r.world.starts()), (0, 0, 1));
+    }
+
+    #[test]
+    fn measuring_changes_nothing_and_the_connection_comes_back() {
+        let r = rig(|_| {});
+        // Without a connection it leaves none behind.
+        r.ctl.send(Cmd::Measure);
+        let v = measured(&r);
+        assert_eq!((v.note, v.speed.unwrap().method), (Some(Note::MeasureDone), None));
+        assert_eq!((v.phase, v.waiting.count(), r.world.engines()), (Phase::Off, 0, 0));
+
+        r.ctl.send(Cmd::Connect);
+        let before = r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::Measure);
+        r.until("the first run", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Measuring(s) if s.step > 1)));
+        let v = measured(&r);
+        assert_eq!((v.network, v.waiting.count()), (before.network, 0));
+        // With the method the connection had, though Auto had chosen it.
+        assert_eq!(v.speed.unwrap().method, before.strategy);
+        let v = r.until_phase(Phase::On(State::Active));
+        assert_eq!((v.strategy, r.world.engines()), (before.strategy, 1));
+        // The result is about these settings and this network.
+        r.ctl.send(Cmd::SetMode(Mode::General));
+        assert!(r.until_waiting(1).speed.is_some(), "not in use yet");
+        r.ctl.send(Cmd::Apply);
+        r.until("no old result", |e| matches!(e, Event::Changed(v) if v.network.mode == Mode::General && v.speed.is_none()));
+    }
+
+    #[test]
+    fn a_measurement_of_another_network_is_forgotten() {
+        let r = rig(|w| w.link = Some(1));
+        r.ctl.send(Cmd::Measure);
+        assert!(measured(&r).speed.is_some());
+        r.world.edit(|w| w.link = Some(2));
+        r.until("nothing of the other network", |e| matches!(e, Event::Changed(v) if v.speed.is_none() && v.phase == Phase::Off));
+    }
+
+    #[test]
+    fn a_cancelled_measurement_brings_the_connection_back() {
+        for step in [1, 3, 6] {
+            let r = rig(|w| w.probe_time = Duration::from_millis(5));
+            r.ctl.send(Cmd::Connect);
+            let before = r.until_phase(Phase::On(State::Active));
+            r.ctl.send(Cmd::Measure);
+            r.until("this step", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Measuring(s) if s.step >= step)));
+            let at = Instant::now();
+            r.ctl.cancel_diag();
+            let v = measured(&r);
+            assert_eq!((&v.note, &v.speed), (&Some(Note::MeasureCancelled), &None));
+            assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+            // Cancelled before the engine was stopped, the connection is there all along.
+            let v = if v.phase == Phase::On(State::Active) { v } else { r.until_phase(Phase::On(State::Active)) };
+            assert_eq!((v.strategy, r.world.engines()), (before.strategy, 1));
+        }
+    }
+
+    #[test]
+    fn a_measurement_that_cannot_go_on_still_gives_the_connection_back() {
+        // The driver fails only while it is measured.
+        let r = rig(|_| {});
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.world.edit(|w| w.start_error = Some(1275));
+        r.ctl.send(Cmd::Measure);
+        let v = measured(&r);
+        assert_eq!(v.note, Some(Note::MeasureStopped));
+        assert!(matches!(&v.speed.unwrap().end, crate::speed::End::Engine(_)));
+        r.world.edit(|w| w.start_error = None);
+        r.until("a connection or its failure", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::On(State::Active | State::Failed(_)))));
+    }
+
+    #[test]
+    fn exit_ends_a_measurement_at_once() {
+        let r = rig(|w| w.probe_time = Duration::from_millis(5));
+        r.ctl.send(Cmd::Connect);
+        r.until_phase(Phase::On(State::Active));
+        r.ctl.send(Cmd::Measure);
+        r.until("the app's side", |e| matches!(e, Event::Changed(v) if matches!(v.phase, Phase::Measuring(s) if s.with)));
+        let at = Instant::now();
+        r.ctl.send(Cmd::Exit);
+        r.until("stopped", |e| *e == Event::Stopped);
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        assert_eq!(r.world.engines(), 0);
+    }
+
     #[test]
     fn a_test_does_not_apply_what_waits() {
         let r = rig(|_| {});

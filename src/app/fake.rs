@@ -14,13 +14,16 @@ use crate::diag::Progress;
 use crate::dns::intercept::{DnsStats, ResolverReadiness};
 use crate::engine::{EngineOptions, StatsSnapshot, StrategyId};
 use crate::net::isp::{IspInfo, KnownIsp};
+use crate::dpi::{self, Heard};
 use crate::health::Line;
+use crate::method_scan;
 use crate::net::netid::{net_id_from, netid_from, Link, LinkKind, NetId, Route};
 use crate::scan::Found;
 use crate::sites;
+use crate::speed;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,6 +36,22 @@ pub struct WorldState {
     /// Hosts that differ from the rest (sub-domains too).
     pub rules: Vec<(&'static str, Rule)>,
     pub offline: bool,
+    /// These open the small message only.
+    pub small_only: Vec<StrategyId>,
+    /// These open every second time.
+    pub flaky: Vec<StrategyId>,
+    /// With these every second message is sent again.
+    pub repeats: Vec<StrategyId>,
+    /// These keep ordinary sites away.
+    pub harmful: Vec<StrategyId>,
+    /// Once, in this round of the engine, the ordinary sites do not answer.
+    pub lose_control_once_in: Option<usize>,
+    settings: usize,
+    /// The Internet goes away when this one is tried.
+    pub ends_at: Option<StrategyId>,
+    pub scan_limit: Duration,
+    /// Messages sent through the engine while it changes them.
+    treated: u64,
     /// How many times faster the supervisor's clock runs.
     pub hurry: u32,
     /// The system's DNS server does not answer.
@@ -41,12 +60,24 @@ pub struct WorldState {
     /// Every so many tries towards a public address fail.
     pub lose_every: usize,
     pub dead_control: Option<&'static str>,
+    /// The engine makes the line slower.
+    pub slows: bool,
+    /// The stop list of the measuring servers; `None`: it cannot be read.
+    pub stop_list: Option<String>,
+    /// How long reading it takes.
+    pub list_time: Duration,
+    /// Times it was asked for.
+    list_reads: usize,
+    /// Every measuring server that was asked.
+    finds: Vec<&'static str>,
     /// Secure DNS runs but sees no lookup.
     pub dns_quiet: bool,
     /// The addresses of this provider connect faster than those of the others.
     pub best_dns: Option<DnsProvider>,
     /// The Secure DNS provider in use.
     provider: &'static str,
+    /// Times the method was changed.
+    rounds: usize,
     connects: usize,
     /// Starting the engine fails with this Win32 code.
     pub start_error: Option<u32>,
@@ -125,14 +156,29 @@ impl World {
                 working: vec![StrategyId::Disorder],
                 rules: Vec::new(),
                 offline: false,
+                small_only: Vec::new(),
+                flaky: Vec::new(),
+                repeats: Vec::new(),
+                harmful: Vec::new(),
+                lose_control_once_in: None,
+                settings: 0,
+                ends_at: None,
+                scan_limit: method_scan::LIMIT,
+                treated: 0,
                 hurry: 1,
                 system_dns_down: false,
                 vpn: false,
                 lose_every: 0,
                 dead_control: None,
+                slows: false,
+                stop_list: None,
+                list_time: Duration::ZERO,
+                list_reads: 0,
+                finds: Vec::new(),
                 dns_quiet: false,
                 best_dns: None,
                 provider: "cloudflare",
+                rounds: 0,
                 connects: 0,
                 start_error: None,
                 dns_down: false,
@@ -197,6 +243,15 @@ impl World {
         self.lock().starts
     }
 
+    pub fn list_reads(&self) -> usize {
+        self.lock().list_reads
+    }
+
+    /// The measuring servers that were asked, in order.
+    pub fn finds(&self) -> Vec<&'static str> {
+        self.lock().finds.clone()
+    }
+
     /// The connection test on this world.
     pub fn compare_deps(&self) -> compare::Deps {
         compare::Deps {
@@ -210,12 +265,39 @@ impl World {
         }
     }
 
+    /// The Scan on this world.
+    pub fn method_scan_deps(&self) -> method_scan::Deps {
+        method_scan::Deps {
+            engine: Box::new(self.clone()),
+            prober: Arc::new(self.clone()),
+            line: Arc::new(self.clone()),
+            timeout: Duration::from_secs(3),
+            settle: self.settle,
+            limit: self.lock().scan_limit,
+            flush_dns: Box::new(|| {}),
+        }
+    }
+
+    /// "Measure my Internet" on this world.
+    pub fn speed_deps(&self) -> speed::Deps {
+        speed::Deps {
+            engine: Box::new(self.clone()),
+            net: Arc::new(self.clone()),
+            settle: self.settle,
+            gap: self.settle / 10,
+            calm: self.settle,
+            transfer: Duration::from_secs(3),
+            budget: speed::Deps::real().budget,
+        }
+    }
+
     /// A backend that keeps its config and reports in `dir`.
     pub fn backend(&self, dir: &Path) -> Backend {
         let (me, diag_world, out) = (self.clone(), self.clone(), dir.to_path_buf());
         let (get_world, set_world) = (self.clone(), self.clone());
         let (scan_world, link_world) = (self.clone(), self.clone());
-        let test_world = self.clone();
+        let (test_world, methods_world, speed_world) = (self.clone(), self.clone(), self.clone());
+        let list_world = self.clone();
         Backend {
             start: Box::new(move |cfg: &Config| {
                 let deps = Deps {
@@ -231,7 +313,7 @@ impl World {
                 };
                 (deps, sites::targets(cfg))
             }),
-            diag: Box::new(move |_cfg, seen, cancel, progress| {
+            diag: Box::new(move |_cfg, before, cancel, progress| {
                 const STEPS: usize = 12;
                 let pause = diag_world.lock().diag_step;
                 for step in 1..=STEPS {
@@ -246,12 +328,21 @@ impl World {
                 let path = out.join("karasu-diag-preview.txt");
                 let code = crate::report_code::load_or_create(&out.join("report-code.txt"));
                 let code = code.as_deref().unwrap_or(crate::report_code::NONE);
-                let seen = seen.map_or_else(|| "none".to_owned(), |d| d.line());
-                std::fs::write(&path, format!("This is a preview, not a real report.\nReport code: {code}\nLast connection: {seen}\n"))?;
+                let seen = before.dns.map_or_else(|| "none".to_owned(), |d| d.line());
+                std::fs::write(&path, format!("This is a preview, not a real report.\nReport code: {code}\nLast connection: {seen}\n{}{}", before.scan.map_or_else(String::new, |s| s.report(s.at)), before.speed.map_or_else(String::new, |s| format!("Last measurement of the Internet\n{}", s.report()))))?;
                 Ok(path)
             }),
             compare: Box::new(move |cfg, known, cancel, progress| {
                 compare::run(test_world.compare_deps(), cfg, known, cancel, progress)
+            }),
+            scan_methods: Box::new(move |cfg, cancel, progress| {
+                method_scan::run(methods_world.method_scan_deps(), cfg, cancel, progress)
+            }),
+            // The tests measure whatever the switch says; the preview shows what it says.
+            speed_offered: cfg!(test) || speed::OFFERED,
+            speed_servers: Box::new(move |cancel| speed::allowed(Arc::new(list_world.clone()), cancel)),
+            measure: Box::new(move |cfg, known, servers, cancel, progress| {
+                speed::run(speed_world.speed_deps(), cfg, known, servers, cancel, progress)
             }),
             scan: Arc::new(move |host| {
                 let pause = {
@@ -301,13 +392,19 @@ struct FakeEngine(World);
 
 impl EngineApi for FakeEngine {
     fn set_options(&self, opts: EngineOptions) {
-        self.0.lock().opts = Some(opts);
+        let mut w = self.0.lock();
+        w.offline |= !opts.paused && w.ends_at == Some(opts.strategy);
+        w.rounds += usize::from(!opts.paused);
+        w.settings += 1;
+        w.opts = Some(opts);
     }
     fn stats(&self) -> StatsSnapshot {
         // Traffic, so the watch over Secure DNS has something to go by.
         let mut w = self.0.lock();
         w.packets += 100;
-        StatsSnapshot { seen: w.packets, ..StatsSnapshot::default() }
+        let repeats = w.opts.as_ref().is_some_and(|o| w.repeats.contains(&o.strategy));
+        let again = if repeats { w.treated / 2 } else { w.treated / 40 };
+        StatsSnapshot { seen: w.packets, connections: w.treated, hello_retransmits: again, ..StatsSnapshot::default() }
     }
     fn is_running(&self) -> bool {
         true
@@ -360,10 +457,14 @@ impl EngineFactory for World {
     }
 }
 
-impl Prober for World {
-    fn probe(&self, host: &str, _timeout: Duration) -> ProbeResult {
+impl World {
+    fn answer(&self, host: &str, large: bool) -> ProbeResult {
         let w = {
             let mut w = self.lock();
+            let control = Config::default().control_hosts.iter().any(|c| c == host);
+            if !control && w.opts.as_ref().is_some_and(|o| !o.paused) {
+                w.treated += 1;
+            }
             if cfg!(test) {
                 w.asked.push(host.to_owned());
             }
@@ -379,17 +480,22 @@ impl Prober for World {
         let helps = |list: &[StrategyId]| {
             w.opts
                 .as_ref()
-                .is_some_and(|o| !o.paused && list.contains(&o.strategy))
+                .is_some_and(|o| {
+                    let s = &o.strategy;
+                    let now = !w.flaky.contains(s) || w.rounds.is_multiple_of(2);
+                    !o.paused && list.contains(s) && now && !(large && w.small_only.contains(s))
+                })
         };
+        let harmed = w.opts.as_ref().is_some_and(|o| !o.paused && w.harmful.contains(&o.strategy));
         let no_name = w.system_dns_down && w.opts.as_ref().is_none_or(|o| o.dns == DnsChoice::Off || w.dns_down);
         if no_name && !w.offline {
             return ProbeResult::DnsFail;
         }
-        if w.dead_control == Some(host) {
+        if control && w.lose_control_once_in == Some(w.settings) || w.dead_control == Some(host) {
             return ProbeResult::Timeout;
         }
         let open = match rule {
-            _ if control => true,
+            _ if control => !harmed,
             Some(Rule::Open) => true,
             Some(Rule::Needs(list)) => helps(&list),
             Some(Rule::NeedsDns) => {
@@ -407,8 +513,38 @@ impl Prober for World {
             ProbeResult::Reset
         }
     }
-    fn probe_large(&self, host: &str, timeout: Duration) -> ProbeResult {
-        self.probe(host, timeout)
+}
+
+impl Prober for World {
+    fn probe(&self, host: &str, _timeout: Duration) -> ProbeResult {
+        self.answer(host, false)
+    }
+    fn probe_large(&self, host: &str, _timeout: Duration) -> ProbeResult {
+        self.answer(host, true)
+    }
+}
+
+/// A box that behaves as the sites do: a blocked name passes with the methods that work.
+impl dpi::Line for World {
+    fn address(&self, _host: &str, _wait: Duration) -> Option<IpAddr> {
+        (!self.lock().offline).then_some(IpAddr::from([203, 0, 113, 1]))
+    }
+    fn say(&self, _to: IpAddr, hello: &[u8], ttl: Option<u8>, _wait: Duration) -> Heard {
+        let pause = self.lock().probe_time;
+        std::thread::sleep(pause / 4);
+        // The name is cut in the middle when there are two records; then none is found.
+        let name = crate::proto::tls::find_sni(hello).map_or_else(|| "discord.com".to_owned(), |s| s.host);
+        if ttl.is_some_and(|ttl| ttl < 4) {
+            return Heard::Silence;
+        }
+        if name.ends_with(".org") {
+            return Heard::Hello { echo: true };
+        }
+        match self.answer(&name, false) {
+            ProbeResult::Ok => Heard::Hello { echo: true },
+            ProbeResult::Reset => Heard::Reset,
+            _ => Heard::Silence,
+        }
     }
 }
 
@@ -452,6 +588,53 @@ impl Line for World {
     }
 }
 
+/// A line of about 48 Mbit/s down and 9 up. With `slows` the engine takes a good part of it.
+impl speed::Net for World {
+    fn stop_list(&self) -> Option<Vec<u8>> {
+        let (list, pause) = {
+            let mut w = self.lock();
+            w.list_reads += 1;
+            (w.stop_list.clone(), w.list_time)
+        };
+        std::thread::sleep(pause);
+        list.map(String::into_bytes)
+    }
+    fn find(&self, server: &'static speed::Server, _: &speed::Budget, _: speed::Until<'_>) -> Option<SocketAddr> {
+        let mut w = self.lock();
+        w.finds.push(server.host);
+        (!w.offline).then_some(SocketAddr::from(([203, 0, 113, 9], 443)))
+    }
+    fn knock(&self, to: SocketAddr, limit: Duration, _: &AtomicBool) -> Option<Duration> {
+        Line::connect(self, to, limit).map(|d| d + Duration::from_millis(40))
+    }
+    fn carry(
+        &self,
+        _: &speed::Server,
+        _: SocketAddr,
+        speed::Load { way, bytes, moved }: speed::Load<'_>,
+        budget: &speed::Budget,
+        until: speed::Until<'_>,
+    ) -> std::io::Result<()> {
+        const PIECES: u64 = 16;
+        let (slowed, pause) = {
+            let w = self.lock();
+            (w.slows && w.engines > 0, w.probe_time)
+        };
+        // The preview shows a real pace; the tests do not wait for it.
+        let pace = if way == speed::Way::Down { 175 } else { 335 } * if slowed { 2 } else { 1 };
+        for _ in 0..PIECES {
+            if until.over() || self.lock().offline {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let quick = pause < Duration::from_millis(10);
+            std::thread::sleep(if quick { pause.max(Duration::from_millis(1)) } else { Duration::from_millis(pace) });
+            budget.spend(bytes / PIECES)?;
+            moved.fetch_add(bytes / PIECES, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
 impl NetIdSource for World {
     fn current(&self, https_asn: Option<u32>) -> NetId {
         net_id_from(Some([2, 0, 0, 0, 0, 1]), https_asn)
@@ -470,8 +653,8 @@ impl IspLookup for World {
 }
 
 /// The preview exe: the real tray app over [`World`]. Arguments, in any order: a scenario
-/// (`blocked` is the default, `open`, `partial`, `none-works`, `offline`, `error-<code>`, `dns-down`,
-/// `dns-quiet`, `dns-google` (its addresses are faster), `vpn`, `lossy`, `crash` (Start with Windows takes the worker down)),
+/// (`blocked` is the default, `open`, `scan` (methods that differ), `scan-line` (the Internet goes away in the Scan), `partial`, `none-works`, `offline`, `error-<code>`, `dns-down`,
+/// `slows` (Measure finds the line slower with the app), `speed-stopped` (the stop list switches Measure off), `dns-quiet`, `dns-google` (its addresses are faster), `vpn`, `lossy`, `crash` (Start with Windows takes the worker down)),
 /// `hurry=<n>` (the supervisor's clock runs n times faster), `slow-stop`, `fast`, `light` or `dark`, `update` (a newer version exists), and `empty` or `own`
 /// to replace the list. `stay` keeps the panel open without the focus. `script=<file>` plays a
 /// file of steps, see [`play`]; `home=<folder>` keeps the settings there.
@@ -500,6 +683,11 @@ pub fn run_preview() -> i32 {
         w.autostart_panics = has("crash");
         w.best_dns = has("dns-google").then_some(DnsProvider::Google);
         w.vpn = has("vpn");
+        w.slows = has("slows");
+        w.stop_list = has("speed-stopped").then(|| "off".to_owned());
+        if !fast {
+            w.list_time = Duration::from_millis(700);
+        }
         w.lose_every = if has("lossy") { 2 } else { 0 };
         w.rules = vec![("pastebin.com", Rule::Open), ("wattpad.com", Rule::NeedsDns)];
         if has("partial") {
@@ -507,6 +695,18 @@ pub fn run_preview() -> i32 {
                 ("roblox.com", Rule::Needs(vec![StrategyId::SplitSni])),
                 ("archive.ph", Rule::Dead),
             ]);
+        }
+        // As the reports from Superonline: one opens only small messages, one is slow and repeats.
+        if has("scan") {
+            w.working = vec![StrategyId::FakeTtlSplit, StrategyId::FakeTtl, StrategyId::Split1, StrategyId::Overlap, StrategyId::FakeCopy];
+            w.small_only = vec![StrategyId::Split1];
+            w.repeats = vec![StrategyId::FakeTtl];
+            w.flaky = vec![StrategyId::FakeCopy];
+            w.harmful = vec![StrategyId::OverlapReversed];
+            w.rules.clear();
+        }
+        if has("scan-line") {
+            w.ends_at = Some(StrategyId::Overlap);
         }
         if has("none-works") {
             w.working.clear();
@@ -557,7 +757,7 @@ pub fn run_preview() -> i32 {
         } else {
             has("light").then_some(false)
         },
-        check_update: Arc::new(move || Ok(newer.then(|| "26.12.4".to_owned()))),
+        check_update: Arc::new(move || Ok(newer.then(|| "26.12.9".to_owned()))),
         first_check: Duration::from_millis(100),
         ready: script.map(|file| {
             Box::new(move || {

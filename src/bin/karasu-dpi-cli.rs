@@ -8,6 +8,7 @@ use karasu_dpi::config::{Config, DnsChoice, Mode, StrategyChoice};
 use karasu_dpi::diag;
 use karasu_dpi::dns::intercept::DnsStats;
 use karasu_dpi::engine::{Engine, EngineOptions, StrategyId};
+use karasu_dpi::method_scan;
 use karasu_dpi::net::{isp, netid};
 use karasu_dpi::{logging, platform, sites};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,6 +105,21 @@ struct Args {
     /// line per status change). With --probe: select once, probe and exit.
     #[arg(long, requires = "cli", conflicts_with = "strategy")]
     auto: bool,
+    /// Run the Scan of the app (questions about the box, then every method twice), print its result
+    /// and exit. Asks the prefilled sites, never those of the settings; see --scan-site.
+    #[arg(long, requires = "cli", conflicts_with_all = ["strategy", "auto", "probe", "run_ms"])]
+    scan: bool,
+    /// Scan this site instead of the prefilled ones (repeatable).
+    #[arg(long, requires = "scan")]
+    scan_site: Vec<String>,
+    /// End the Scan after this many seconds; what is missing is said.
+    #[arg(long, requires = "scan")]
+    scan_limit_s: Option<u64>,
+    /// Do by itself what a person would try by hand, with the worker of the tray app, and say of each
+    /// step whether it passed. Settings and reports go to this folder, which must be empty.
+    #[cfg(feature = "sim")]
+    #[arg(long, requires = "cli", conflicts_with_all = ["strategy", "auto", "probe", "run_ms", "scan"])]
+    drive: Option<std::path::PathBuf>,
     /// Per-probe timeout in milliseconds (the unattended --auto run caps it at 3000).
     #[arg(long, requires = "cli", default_value_t = cli::DEFAULT_TIMEOUT_MS)]
     timeout_ms: u64,
@@ -114,7 +130,9 @@ struct Args {
     #[cfg(feature = "sim")]
     #[arg(long, requires = "cli", value_delimiter = ',')]
     sim_block: Vec<String>,
-    /// What the simulated DPI does: first-segment, any-segment, strict, drop or strict-drop.
+    /// What the simulated DPI does: first-segment, any-segment, strict, drop, strict-drop, or one that
+    /// follows the reports: field-plain, field-superonline, field-no-ttl, field-window,
+    /// field-no-decoys, field-first-record.
     #[cfg(feature = "sim")]
     #[arg(long, requires = "cli", default_value = "first-segment")]
     sim_mode: karasu_dpi::sim::SimMode,
@@ -284,10 +302,6 @@ fn run_cli(args: &Args) -> i32 {
     } else {
         Some(args.strategy.unwrap_or(StrategyId::SplitSni))
     };
-    if strategy == Some(StrategyId::HttpHost) {
-        eprintln!("error: strategy http-host is not available yet");
-        return EXIT_ENGINE;
-    }
     let (tx, rx) = mpsc::channel::<()>();
     let cancel = Arc::new(AtomicBool::new(false));
     if let Some(ms) = args.run_ms {
@@ -322,6 +336,23 @@ fn run_cli(args: &Args) -> i32 {
             return EXIT_ENGINE;
         }
     };
+    if args.scan {
+        return run_scan(args, &cancel, sim);
+    }
+    #[cfg(feature = "sim")]
+    if let Some(dir) = &args.drive {
+        let done = karasu_dpi::app::drive::run(dir, args.sim_block.first().map(String::as_str));
+        if let Some(s) = sim {
+            stop_sim(s);
+        }
+        return match done {
+            Ok(all) => i32::from(!all),
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                2
+            }
+        };
+    }
     let cfg = Config::load_or_default(&platform::paths::config_path());
     let mode = Mode::from(args.mode);
     let mut base_opts = EngineOptions {
@@ -396,6 +427,41 @@ fn run_cli(args: &Args) -> i32 {
         if let Some(d) = last_dns {
             println!("final {}", dns_text(&d));
         }
+    }
+    code
+}
+
+/// `--cli --scan`: exit code 0 when the Scan ran to its end or its time limit.
+fn run_scan(args: &Args, cancel: &AtomicBool, sim: Option<Sim>) -> i32 {
+    let mut cfg = Config::default();
+    cfg.mode = args.mode.into();
+    cfg.dns = args.dns.into();
+    if !args.scan_site.is_empty() {
+        cfg.sites.clear();
+        for site in &args.scan_site {
+            if let Err(e) = sites::add(&mut cfg.sites, site) {
+                eprintln!("error: {site}: {e}");
+                return 2;
+            }
+        }
+    }
+    let mut deps = method_scan::Deps::real();
+    if let Some(s) = args.scan_limit_s {
+        deps.limit = Duration::from_secs(s);
+    }
+    let started = Instant::now();
+    let found = method_scan::run(deps, &cfg, cancel, &mut |s, _| println!("[{}/{}] {:?}", s.step, s.total, s.doing));
+    let code = match &found {
+        Some(scan) => {
+            println!("{}", scan.report(scan.at));
+            i32::from(!matches!(scan.end, method_scan::End::Done | method_scan::End::TimeUp))
+        }
+        None => 1,
+    };
+    println!("scan: took_ms={}", started.elapsed().as_millis());
+    if let Some(s) = sim {
+        println!("stats: {}", sim_stats_text(&s));
+        stop_sim(s);
     }
     code
 }
@@ -546,6 +612,7 @@ fn watch(rx: &mpsc::Receiver<()>, engine: &Option<Engine>, sim: &Option<Sim>) ->
             );
             tracing::info!("{line}");
             println!("{line}");
+            engine.poll_udp();
             if !engine.is_running() {
                 eprintln!("error: the engine loop stopped unexpectedly");
                 code = EXIT_ENGINE;

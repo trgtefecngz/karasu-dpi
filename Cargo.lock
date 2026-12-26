@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "karasu-dpi"
-version = "26.12.3"
+version = "26.12.4"
 dependencies = [
  "anyhow",
  "clap",

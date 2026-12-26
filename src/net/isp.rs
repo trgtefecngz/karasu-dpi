@@ -15,7 +15,7 @@ use reqwest::blocking::Client;
 use serde::Deserialize;
 
 use crate::config::IspChoice;
-use crate::engine::StrategyId;
+use crate::engine::{Standing, StrategyId};
 
 /// Largest response body accepted from either lookup service.
 const MAX_BODY: usize = 16 * 1024;
@@ -113,7 +113,9 @@ impl KnownIsp {
         };
         // Methods with the same rate keep the guessed order.
         order.sort_by_key(|s| {
-            let of = || rows.iter().filter(|m| m.method == *s);
+            // One PC that a new method helped does not move it before the known ones.
+            let new = s.standing() == Standing::Experimental;
+            let of = || rows.iter().filter(|m| m.method == *s && (!new || m.pcs >= MIN_PCS));
             let (opened, tried) = of().fold((0u64, 0u64), |(o, t), m| {
                 (o + u64::from(m.opened), t + u64::from(m.tried))
             });
@@ -122,23 +124,19 @@ impl KnownIsp {
         order
     }
 
-    /// These orders are GUESSES, not measurements, and have not been verified on a real ISP. The
-    /// rest follows [`StrategyId::all`] (see there for which DPI model each
-    /// strategy beats). One rule holds for every ISP: a strategy that cuts inside the host name
-    /// comes before `Split1`, which leaves the name whole in the second segment and goes last. `HttpHost` is never
-    /// included (it does nothing on port 443); every other strategy appears exactly once.
+    /// The order that follows from the few reports there are: [`StrategyId::all`], but on Superonline
+    /// a decoy with a broken checksum opened nothing and `Split1` did, so the reserve comes earlier
+    /// there. Every strategy appears exactly once.
     fn guessed_order(&self) -> Vec<StrategyId> {
         use StrategyId::*;
         let head: &[StrategyId] = match self {
-            KnownIsp::TurkTelekom => &[FakeTtlSplit, Disorder, SplitSni],
-            // Two reports, but from one PC: still a guess.
-            KnownIsp::Superonline => &[FakeTtl, FakeTtlSplit, Disorder, SplitSni],
-            KnownIsp::Vodafone => &[Disorder, SplitSni, FakeTtl],
+            // Three reports, but from one PC: still a guess.
+            KnownIsp::Superonline => &[FakeTtl, FakeTtlSplit, Split1, Disorder, SplitSni],
             _ => &[],
         };
         let mut order: Vec<StrategyId> = head.to_vec();
         for s in StrategyId::all() {
-            if *s != HttpHost && !order.contains(s) {
+            if !order.contains(s) {
                 order.push(*s);
             }
         }
@@ -266,7 +264,7 @@ fn http_client(timeout: Duration) -> Result<Client> {
         .connect_timeout(timeout)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("karasu-dpi")
+        // No User-Agent: who asks is nobody else's business.
         .build()
         .context("cannot build HTTP client")
 }
@@ -494,14 +492,14 @@ mod tests {
         let tt = KnownIsp::TurkTelekom;
         let first = |isp: KnownIsp, text: &str| {
             let o = isp.order_from(&measured(text));
-            assert_eq!(o.len(), StrategyId::all().len() - 1, "nothing is left out");
+            assert_eq!(o.len(), StrategyId::all().len(), "nothing is left out");
             o[..2].to_vec()
         };
-        assert_eq!(first(tt, ""), [FakeTtlSplit, Disorder]);
+        assert_eq!(first(tt, ""), [FakeTtlSplit, FakeTtl]);
         // Too few PCs change nothing.
         let few =
             "TurkTelekom discord.com fake-bad-sum 2 2 2\nTurkTelekom own fake-bad-sum 60 60 1";
-        assert_eq!(first(tt, few), [FakeTtlSplit, Disorder]);
+        assert_eq!(first(tt, few), [FakeTtlSplit, FakeTtl]);
         let many = "TurkTelekom discord.com split-sni 2 8 8\n\
                     TurkTelekom discord.com disorder 1 8 8\n\
                     TurkTelekom discord.com fake-bad-sum 8 8 8\n\
@@ -511,8 +509,20 @@ mod tests {
         assert_eq!(first(KnownIsp::Vodafone, many), [FakeBadSum, SplitSni]);
         // Its own count more.
         let both = format!("{many}\nVodafone discord.com fake-ttl 3 3 3");
-        assert_eq!(first(KnownIsp::Vodafone, &both), [FakeTtl, Disorder]);
+        assert_eq!(first(KnownIsp::Vodafone, &both), [FakeTtl, FakeTtlSplit]);
         assert_eq!(first(tt, &both), [FakeBadSum, SplitSni]);
+    }
+
+    #[test]
+    fn a_new_method_moves_up_by_reports_from_three_pcs_only() {
+        let line = |method: &str, n: u32| format!("TurkTelekom discord.com {method} {n} {n} {n}\n");
+        let tt = KnownIsp::TurkTelekom;
+        let known = "TurkTelekom discord.com fake-ttl 1 9 9\n".to_owned();
+        let order = tt.order_from(&measured(&(known.clone() + &line("overlap", 2))));
+        assert_eq!(order[0], StrategyId::FakeTtl);
+        assert!(order[6..].contains(&StrategyId::Overlap));
+        let order = tt.order_from(&measured(&(known + &line("overlap", 3))));
+        assert_eq!(order[0], StrategyId::Overlap);
     }
 
     #[test]
@@ -522,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn preferred_order_complete_without_http_host() {
+    fn the_order_holds_every_method_and_begins_with_what_opened_sites() {
         let all = [
             KnownIsp::TurkTelekom,
             KnownIsp::Superonline,
@@ -534,56 +544,19 @@ mod tests {
         ];
         for k in all {
             let order = k.guessed_order();
-            assert!(!order.contains(&StrategyId::HttpHost), "{k:?}");
-            for s in StrategyId::all()
-                .iter()
-                .filter(|s| **s != StrategyId::HttpHost)
-            {
+            for s in StrategyId::all() {
                 assert_eq!(order.iter().filter(|o| *o == s).count(), 1, "{k:?} {s:?}");
             }
-            assert_eq!(order.len(), StrategyId::all().len() - 1, "{k:?}");
+            assert_eq!(order.len(), StrategyId::all().len(), "{k:?}");
         }
-        assert_eq!(
-            KnownIsp::TurkTelekom.guessed_order()[0],
-            StrategyId::FakeTtlSplit
-        );
-        assert_eq!(
-            KnownIsp::Vodafone.preferred_order(),
-            vec![
-                StrategyId::Disorder,
-                StrategyId::SplitSni,
-                StrategyId::FakeTtl,
-                StrategyId::FakeTtlSplit,
-                StrategyId::FakeBadSum,
-                StrategyId::Split1,
-            ]
-        );
-        assert_eq!(
-            KnownIsp::Superonline.preferred_order(),
-            vec![
-                StrategyId::FakeTtl,
-                StrategyId::FakeTtlSplit,
-                StrategyId::Disorder,
-                StrategyId::SplitSni,
-                StrategyId::FakeBadSum,
-                StrategyId::Split1,
-            ]
-        );
-        // Unknown ISP: the order is the default one, mildest cutter inside the name first.
-        assert_eq!(
-            KnownIsp::Other.guessed_order(),
-            vec![
-                StrategyId::SplitSni,
-                StrategyId::Disorder,
-                StrategyId::FakeTtlSplit,
-                StrategyId::FakeTtl,
-                StrategyId::FakeBadSum,
-                StrategyId::Split1,
-            ]
-        );
-        // `Split1` leaves the name whole in the second segment: it is last everywhere.
+        use StrategyId::*;
         for k in all {
-            assert_eq!(k.guessed_order().last(), Some(&StrategyId::Split1), "{k:?}");
+            let want = match k {
+                KnownIsp::Superonline => [FakeTtl, FakeTtlSplit, Split1, Disorder, SplitSni, FakeBadSum],
+                _ => [FakeTtlSplit, FakeTtl, FakeBadSum, Split1, Disorder, SplitSni],
+            };
+            assert_eq!(k.preferred_order()[..6], want, "{k:?}");
+            assert_eq!(k.preferred_order()[6..], [Overlap, FakeSeq, OverlapReversed, FakeCopy], "{k:?}");
         }
     }
 

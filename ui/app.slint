@@ -56,6 +56,27 @@ export struct TestRow {
     cells: [Cell],
 }
 
+// One line of the Scan: a method, or none (index -1).
+export struct ScanRow {
+    index: int,
+    name: string,
+    small: Cell,
+    browser: Cell,
+    time: string,
+    again: Cell,
+    running: bool,
+    best: bool,
+    chosen: bool,
+    can-use: bool,
+}
+
+// One line of "Measure my Internet".
+export struct SpeedRow {
+    name: string,
+    without: string,
+    with: string,
+}
+
 export global App {
     in property <string> version;
     // The window is on screen; nothing animates while it is not.
@@ -144,6 +165,19 @@ export global App {
     callback save-profile();
     callback delete-profile();
 
+    // ---- scan of the methods, a page behind Network ----
+    in-out property <bool> scan-open;
+    in property <bool> scanning;
+    in property <string> scan-line;
+    // 0 to 1 while it runs.
+    in property <float> scan-progress;
+    in property <[ScanRow]> scan-rows;
+    in property <string> scan-box;
+    in property <string> scan-box-detail;
+    callback open-scan(bool);
+    callback run-scan();
+    callback use-method(int);
+
     // ---- sites ----
     in property <string> sites-summary;
     in property <string> sites-note;
@@ -218,9 +252,34 @@ export global App {
     in property <string> health-word;
     in property <Tone> health-tone;
     in property <string> test-note;
+    // The pages behind Test: 0 none, 1 send report, 2 measure my Internet.
+    in-out property <int> test-page-open;
+    callback open-test-page(int);
     callback run-test();
     callback copy-report();
     callback go-test(int);
+
+    // ---- send report ----
+    // There is a report from this run of the app, and what is known about it.
+    in property <bool> report-made;
+    in property <string> report-line;
+    callback read-report();
+    callback open-form();
+
+    // ---- measure my Internet ----
+    // Not part of every build; without it there is neither the button nor the page.
+    in property <bool> speed-offered: true;
+    in property <bool> measuring;
+    in property <string> speed-line;
+    // 0 to 1 while it runs.
+    in property <float> speed-progress;
+    in property <[SpeedRow]> speed-rows;
+    // What came out of it; empty while there is no result.
+    in property <string> speed-result;
+    in property <string> speed-about;
+    // What it costs, and who learns what.
+    in property <string> speed-offer;
+    callback run-measure();
 
     // ---- settings ----
     in property <bool> autostart;

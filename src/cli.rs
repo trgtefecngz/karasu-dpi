@@ -133,7 +133,7 @@ pub fn format_resolve(name: &str, ips: &[String], ms: u128) -> (bool, String) {
     )
 }
 
-fn tls_config() -> Result<Arc<ClientConfig>, rustls::Error> {
+pub(crate) fn tls_config() -> Result<Arc<ClientConfig>, rustls::Error> {
     // Deprecated only because it lacks post-quantum kx; plain ring is enough for a probe.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());

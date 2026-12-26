@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <strong>26.12.3</strong> · Windows x64 · Rust · AGPL-3.0
+  <strong>26.12.4</strong> · Windows x64 · Rust · AGPL-3.0
 </p>
 
 <p align="center">
@@ -24,9 +24,17 @@
 <p align="center">
   <img src="res/screenshots/panel.png" width="260" alt="The connected panel">
   &nbsp;
-  <img src="res/screenshots/sites.png" width="260" alt="The Sites page">
+  <img src="res/screenshots/scan.png" width="260" alt="A finished Scan: every method and what it opened">
   &nbsp;
   <img src="res/screenshots/test.png" width="260" alt="The Test page with a finished connection test">
+</p>
+
+<p align="center">
+  <img src="res/screenshots/sites.png" width="260" alt="The Sites page">
+  &nbsp;
+  <img src="res/screenshots/speed.png" width="260" alt="Internet speed, without the app and with it">
+  &nbsp;
+  <img src="res/screenshots/report.png" width="260" alt="Send report, in three steps">
 </p>
 
 <p align="center"><sub>The interface, shown with a simulated engine.</sub></p>
@@ -37,18 +45,18 @@ Karasu DPI is an open-source Windows tray application designed to restore access
 
 The application automatically tests bypass methods and chooses a safe strategy for the user's network. All controls are available from a compact system tray panel.
 
-> **Release status — 26.12.3.** The DPI methods are the same as in 26.12.2, for which the first field reports from Türk Telekom and Superonline showed access to all tested blocked addresses. Installing, updating from 26.12.2 and connecting with 26.12.3 were tried on a PC without DPI blocks; field reports for this version are still to come. Compatibility can vary by provider, network and service, and feedback from other networks is welcome.
+> **Release status — 26.12.4.** With earlier versions, field reports from Türk Telekom and Superonline showed access to all tested blocked addresses. This version keeps those methods, corrects them and adds four new ones, which were tried against simulated DPI boxes and with ordinary sites on a PC without DPI blocks; whether they are needed on real providers is what the reports have to show. Compatibility can vary by provider, network and service, and [a report](#feedback-and-contributions) from your network helps, also when everything works.
 >
 > **Use the latest version.** Security and bug fixes are made only in the newest release; older versions do not receive updates.
 
-## New in 26.12.3
+## New in 26.12.4
 
-- **A real installer.** One setup file installs, updates, repairs and removes the app, and keeps your settings.
-- **Secure DNS on Auto compares the providers** and stays with the one that opens more of your sites.
-- **Lost Internet and sleep no longer end the connection at once.** The app waits and goes on by itself.
-- **Changes wait for Apply** while you are connected, so several settings need only one reconnect.
-- **The connection test also checks your own Internet**, so a provider fault is not taken for a block.
-- **Security fixes** for programs that try to use the app's administrator rights, and safer handling of damaged settings.
+- **Scan** tries every method on your sites and shows side by side what each opens and how fast. It also tells what it could find out about the box that blocks. One click chooses a method.
+- **Four new methods** that rest on other tricks than the known ones. Three of them do not need a decoy that runs out before it reaches the site. Auto turns to them by itself, but only when no known method opens anything.
+- **The known methods were reviewed.** Site names are now cut inside the blocked name, repeated packets no longer undo a method, and each method shows what the reports say of it: Proven, Reserve or Experimental.
+- **Send report** makes the report, lets you read it and opens a prepared form on GitHub. The app itself sends nothing.
+- **Internet speed** compares speed, delay and lost tries without the app and with it, only when you press the button.
+- **After Connect** the panel reminds you once that a program that still cannot connect should be closed and opened again.
 
 ## Features
 
@@ -56,12 +64,14 @@ The application automatically tests bypass methods and chooses a safe strategy f
 - **Self-healing** — detects connection problems and searches for a working method again. Results are cached per network.
 - **My Sites** — an editable list with no fixed site-count limit and a search by brand, app or address. Known addresses can be switched individually, and you can add your own. Newly discovered addresses wait for your approval.
 - **Network profiles** — keep different settings for home, mobile or work, and optionally let the app switch with the network.
+- **Scan** — tries every method twice on the enabled sites, small and browser-sized messages apart, in at most two minutes. It changes nothing by itself, and the connection comes back as it was.
 - **Connection test** — compares up to 48 enabled sites without the app, with Secure DNS only, and with the DPI method as well. The report states how many sites were omitted by the test limit.
 - **Targeted and General modes** — restrict DPI processing to selected sites or apply it broadly.
 - **Secure DNS** — automatic or preferred encrypted DNS via Cloudflare, Google or Quad9, or a custom HTTPS endpoint, with a startup readiness check, provider failover and local-name handling.
 - **Manual control** — choose a specific strategy, connect or disconnect at any time, and optionally start with Windows.
 - **Internet check** — the connection test and the report first measure the connection without the app and say in one sentence whether it works, has a problem of its own, or cannot be judged (for example while a VPN runs).
-- **Diagnostics** — a short report for the clipboard, a full report on disk and local logs help identify connection problems and improve future releases.
+- **Internet speed** — download, upload, delay, how much it varies and lost tries, without the app and with it. It says beforehand how much data it may use (100 MB at most) and stops there.
+- **Diagnostics** — a short report for the clipboard, a full report on disk and local logs help identify connection problems and improve future releases. **Send report** leads through sharing one. Both hold the last Scan and the last speed measurement, if there is one.
 
 ## Getting started
 
@@ -104,7 +114,7 @@ Setup asks you to quit Karasu DPI first and then goes on by itself.
 | **Sites** | Add websites, review their addresses and approve discovered ones. Discord, Roblox, Wattpad, Pastebin, Bitly and archive.today are preconfigured. |
 | **Targeted** | Focuses DPI changes on selected sites. IP-only handling is skipped when the address is known to be shared with ordinary traffic. |
 | **General** | Applies DPI processing broadly. QUIC-only applications and tunnels may be affected. |
-| **DPI method** | Auto or a manually selected strategy. Auto suspends DPI changes if no safe method is found. |
+| **DPI method** | Auto or a manually selected strategy. Auto suspends DPI changes if no safe method is found. The list says of each method whether it is **Proven** (opened most blocked sites on at least two PCs), **Reserve** (no such evidence, kept for providers nobody has reported from) or **Experimental** (new). **Scan** beside it compares them all. |
 | **Secure DNS** | Auto connects with a provider that works, then compares Cloudflare, Google and Quad9 in the background: the one whose addresses open more of your sites wins, and only when that is equal the one whose addresses clearly connect faster. The choice is remembered per network. You can also choose a preferred provider, configure a custom HTTPS endpoint or turn encrypted DNS processing off. |
 | **Network profile** | A saved set of mode, method, provider, DNS and QUIC settings. Changes are kept in a profile when you press **Save** under **Manage**. |
 | **Block QUIC** | Depending on the selected mode and target identification, blocks QUIC connection attempts to encourage TCP fallback, where the DPI methods work. |
@@ -126,13 +136,17 @@ Network traffic is processed on your PC, and websites see your normal IP address
 | **Secure DNS** is on **Auto** | Cloudflare, Google **and** Quad9 | About once a day per network, and when sites or method change: the names of your enabled sites (up to 16 addresses), to compare the answers. Choose a provider by hand and nothing is compared |
 | Checking sites | Your enabled sites and a few control sites | Whether they open |
 | Looking for addresses | A site you added under **My Sites** | Which other addresses belong to it |
-| Connection test and report | Also public resolver addresses and your router | Whether the Internet itself works. There is no speed test |
+| Connection test and report | Also public resolver addresses and your router | Whether the Internet itself works |
+| **Scan** | Your enabled sites and a control site such as example.com | What each method opens. To find out how the block works, the control site is sent the name of one blocked site of the built-in catalogue, never of a site you added |
+| **Internet speed**, only when you press Start | GitHub (`raw.githubusercontent.com`) | Reads a small file of this project: has a measuring server been stopped? GitHub sees your IP address |
+| **Internet speed**, after that | One public [LibreSpeed](https://librespeed.org) server: CESNET in Prague; if it does not answer Turris in Prague, then Clouvider in Frankfurt. A stopped server is left out | Random data back and forth, up to 100 MB in all. The server sees your IP address, as every website does. It is not told that you use this app, and it gets no result |
+| **Open form** under Send report | GitHub, in your own browser | Opens an empty form. The address is always the same and holds nothing about you |
 | **Auto-check updates** is on | The GitHub API | About once a day: is there a newer release? |
 
 - **DNS details.** Local names are never sent for the comparison. When encrypted DNS becomes unavailable, queries can pass through to the system resolver. Names that a provider reports as nonexistent are also asked there, because they can belong to a company network or VPN; so a name that the provider blocks on purpose can still resolve.
-- **Reports** stay on your PC until you share them. They contain no addresses and no names of other programs, and the names of sites you added are masked.
+- **Reports** stay on your PC until you share them yourself. The form on GitHub is public, and your GitHub name stands beside it, so read the file before you attach it. Your IP address is not in them; other programs are named only when they are known DPI tools, and the names of sites you added are masked. The comparison of DNS answers shows which address your provider gives for a site of the catalogue.
 - **How a report is made.** It compares the system's DNS answers for your enabled sites with those of the provider you chose, or on **Auto** of the first built-in one that answers; with Secure DNS **Off**, sites you added are left out of this comparison. It then tests the methods: it connects to all enabled sites and looks up their names as a connection with your settings does. It also looks for a VPN adapter and known DPI tools among the running programs.
-- **Report code.** Reports and summaries carry a code such as `K7F3-Q2MD`. It is random, made once on the PC, and only shows which reports come from the same PC. It is not derived from hardware, addresses or names. Delete `%ProgramData%\KarasuDPI\report-code.txt` to get a new one.
+- **Report code.** Reports and summaries carry a code such as `K7F3-Q2MD`. It is random, made once on the PC, and only shows which reports come from the same PC. On the public form it ties your reports to each other and to your GitHub name. It is not derived from hardware, addresses or names. Delete `%ProgramData%\KarasuDPI\report-code.txt` to get a new one.
 - **Files.** Configuration, logs, reports, the strategy cache and the driver files are in `%ProgramData%\KarasuDPI`. Following the network uses a hash of the router's hardware address, stored only there.
 
 ## Build from source
@@ -170,7 +184,7 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-all.ps1
 | Windows tray interface | `src/app/`, `ui/` |
 | WinDivert packet engine | `src/engine/` |
 | DNS over HTTPS | `src/dns/` |
-| Connection test | `src/compare.rs` |
+| Connection test, Scan, Internet speed | `src/compare.rs`, `src/method_scan.rs` and `src/dpi.rs`, `src/speed.rs` |
 | Strategy selection and recovery | `src/auto/` |
 | Site catalogue and address discovery | `src/sites.rs`, `src/scan.rs`, `res/catalogue.txt` |
 | Windows integration | `src/platform/` |
@@ -178,7 +192,13 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-all.ps1
 
 ## Feedback and contributions
 
-Please report reproducible problems in [Issues](../../issues). Include your Windows version, the internet provider, the affected website or app, and the observed behavior. A diagnostic report is especially useful for connection and strategy-selection issues. Review any information before sharing it.
+**Reports from Turkish providers decide what is built next**, also those that say that everything works:
+
+1. **Network → Scan**, wait until it is done.
+2. **Test → Send report → Make report**, then **Open file** and read it.
+3. **Open form**, answer the questions and drag the file into it. The form is public and needs a GitHub account.
+
+Other problems belong in [Issues](../../issues) too. Say which Windows version, provider, website or app it is about, and what happened.
 
 ## License
 

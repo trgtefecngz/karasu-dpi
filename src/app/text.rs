@@ -5,10 +5,13 @@ use crate::auto::monitor::{DnsActivity, PacketActivity, State, ENGINE_IN_THE_WAY
 use crate::auto::select::{SiteResult, SiteState};
 use crate::config::{DnsChoice, IspChoice, Mode, StrategyChoice, Trouble};
 use crate::engine::StrategyId;
+use crate::method_scan::{self, Doing, End, MethodScan};
 use crate::net::isp::KnownIsp;
 use crate::net::netid::LinkKind;
 use crate::sites::{self, Site, SiteId};
+use crate::speed::{self, Speed, Way};
 use std::collections::HashMap;
+use std::time::Duration;
 
 /// The colour of the status and tray icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,18 +61,7 @@ pub struct Face {
 }
 
 /// Manual methods in the order Auto tries them, with a friendly name and what they do.
-/// `HttpHost` is not available yet.
-pub const METHODS: [(StrategyId, &str, &str); 6] = [
-    (
-        StrategyId::SplitSni,
-        "Split at site name",
-        "Cuts the first message inside the site name",
-    ),
-    (
-        StrategyId::Disorder,
-        "Split, reversed",
-        "Sends the cut pieces in reverse order",
-    ),
+pub const METHODS: [(StrategyId, &str, &str); 10] = [
     (
         StrategyId::FakeTtlSplit,
         "Decoy and split",
@@ -88,9 +80,44 @@ pub const METHODS: [(StrategyId, &str, &str); 6] = [
     (
         StrategyId::Split1,
         "Split first byte",
-        "Mild; works only against simple filters",
+        "Nothing false is sent; opened sites on Superonline",
+    ),
+    (
+        StrategyId::Disorder,
+        "Split, reversed",
+        "Sends the cut pieces in reverse order",
+    ),
+    (
+        StrategyId::SplitSni,
+        "Split at site name",
+        "Cuts the first message inside the site name",
+    ),
+    (
+        StrategyId::Overlap,
+        "Decoy in front",
+        "New: the decoy and the first piece in one packet",
+    ),
+    (
+        StrategyId::FakeSeq,
+        "Decoy, out of place",
+        "New: the site drops the decoy as old",
+    ),
+    (
+        StrategyId::OverlapReversed,
+        "Reversed, one byte twice",
+        "New: some Windows servers may not open",
+    ),
+    (
+        StrategyId::FakeCopy,
+        "Decoy, look-alike",
+        "New: the decoy looks like the browser's own message",
     ),
 ];
+
+/// The row of a method in the list to choose from: its name, and what the reports say of it.
+pub fn method_row(s: StrategyId) -> String {
+    format!("{} · {}", strategy_name(s), s.standing().as_str())
+}
 
 pub fn strategy_name(s: StrategyId) -> &'static str {
     METHODS
@@ -265,6 +292,28 @@ fn connection(v: &View) -> Face {
                 )
             };
         }
+        Phase::Scanning(at) => {
+            return Face {
+                action: Action::Cancel,
+                action_text: "Cancel scan",
+                ..busy(
+                    "Scanning…",
+                    "The connection comes back as it was after the scan.",
+                    scan_step(at),
+                )
+            };
+        }
+        Phase::Measuring(at) => {
+            return Face {
+                action: Action::Cancel,
+                action_text: "Cancel measuring",
+                ..busy(
+                    "Measuring…",
+                    "The connection comes back as it was afterwards.",
+                    measure_step(at),
+                )
+            };
+        }
         Phase::Diag { step, total } => {
             return Face {
                 action: Action::Cancel,
@@ -427,6 +476,97 @@ fn connection(v: &View) -> Face {
     }
 }
 
+/// What the Scan does now.
+pub fn scan_step(at: &method_scan::Step) -> String {
+    let doing = match at.doing {
+        Doing::Without => "Without a method",
+        Doing::Asking => "Asking about the block",
+        Doing::Method(m) => strategy_name(m),
+    };
+    format!("Step {} of {}: {doing}", at.step, at.total)
+}
+
+/// What "Measure my Internet" does now.
+pub fn measure_step(at: &speed::Step) -> String {
+    let doing = match at.doing {
+        speed::Doing::Server => return format!("Step 1 of {}: Looking for a server", at.total),
+        speed::Doing::Delay => "delay",
+        speed::Doing::Transfer(Way::Down) => "download",
+        speed::Doing::Transfer(Way::Up) => "upload",
+    };
+    format!("Step {} of {}: {} the app, {doing}", at.step, at.total, if at.with { "With" } else { "Without" })
+}
+
+/// Said before the start: what it costs, who is asked and what that server learns.
+pub fn measure_offer() -> String {
+    format!(
+        "Uses up to {} MB, then stops. Takes one to two minutes; the connection stops meanwhile and comes back as it was. \
+         On Start it first asks GitHub whether a server has been stopped. Then it asks a public LibreSpeed server in \
+         Prague or Frankfurt (the next one if it does not answer), which sees your IP address like any website, but is \
+         not told that you use this app.",
+        speed::MOST_MB
+    )
+}
+
+/// What the numbers with the app stand for.
+pub fn measure_about(s: &Speed) -> String {
+    if s.end == speed::End::Off {
+        return "No measuring server was contacted, and your connection was left as it was.".to_owned();
+    }
+    let engine = match (s.method, s.mode) {
+        (None, _) => "No method was in use, so the app let everything pass.".to_owned(),
+        (Some(m), Mode::General) => format!("General mode: {} worked on this traffic too.", strategy_name(m)),
+        (Some(_), Mode::Targeted) => "Targeted mode: this is ordinary traffic, not that of your sites.".to_owned(),
+    };
+    let used = s.bytes.div_ceil(1_000_000);
+    let server = s.server.map_or_else(String::new, |x| format!(" Server: {}.", x.name));
+    format!("{engine}{server} Used {used} MB. A very fast line may be faster than shown.")
+}
+
+/// "24.6 Mbit/s"
+pub fn mbit(kbps: Option<u32>) -> String {
+    match kbps {
+        None => "–".to_owned(),
+        Some(k) if k >= 100_000 => format!("{} Mbit/s", (k + 500) / 1000),
+        Some(k) => format!("{}.{} Mbit/s", (k + 50) / 1000, (k + 50) % 1000 / 100),
+    }
+}
+
+/// The result of a Scan in one line. The method goes by its friendly name.
+pub fn scan_result(scan: &MethodScan) -> String {
+    if scan.end == End::TimeUp {
+        return format!("Time was up · {}", scan_result(&MethodScan { end: End::Done, ..scan.clone() }));
+    }
+    let all = scan.reachable();
+    match (&scan.end, scan.best()) {
+        (End::Done | End::TimeUp, Some(m)) if scan.blocked() > 0 => {
+            let rounds = scan.rows.iter().find(|r| r.method == m).map_or(&[][..], |r| &r.rounds);
+            format!("{} opens {} of {}", strategy_name(m), scan.fully_open(rounds), plural(all, "site", "sites"))
+        }
+        _ => scan.sentence().trim_end_matches('.').to_owned(),
+    }
+}
+
+/// Said once after Connect. True of any program, so none is named and none is looked for.
+const REOPEN: &str = "If a program still can't connect, close and reopen it.";
+
+/// About the report that would be sent: whether there is one, how old it is, and whether it holds
+/// the last Scan. The second value says whether it can be used.
+pub fn report_state(made: Option<(Duration, Option<u64>)>, scan: Option<u64>) -> (String, bool) {
+    let Some((age, with)) = made else {
+        return ("Takes up to two minutes; the connection stops meanwhile".to_owned(), false);
+    };
+    if scan.is_some() && scan != with {
+        return ("The last scan is not in it. Make a new one.".to_owned(), true);
+    }
+    let made = match age.as_secs() / 60 {
+        0 => "Made just now".to_owned(),
+        n if n < 60 => format!("Made {} ago", plural(n as usize, "minute", "minutes")),
+        _ => "Made more than an hour ago".to_owned(),
+    };
+    (if with.is_some() { format!("{made}, with your scan") } else { made }, true)
+}
+
 /// About a choice that is not in use yet.
 pub const WAITS: &str = "Waits for Apply";
 
@@ -470,8 +610,11 @@ pub fn method_state(v: &View) -> (String, String, Tone) {
             format!("Active via Auto: {}", strategy_name(s)),
             Tone::Busy,
         ),
-        (PacketActivity::Dpi(_), Phase::On(State::Active)) => {
-            ("Active · Manual".to_owned(), "Active · Chosen by hand".to_owned(), Tone::Busy)
+        (PacketActivity::Dpi(s), Phase::On(State::Active)) => {
+            {
+            let note = format!("Active · Chosen by hand · {}", s.standing().as_str());
+            ("Active · Manual".to_owned(), note, Tone::Busy)
+        }
         }
         (_, Phase::On(State::NotBlocked)) => {
             ("Not needed now".to_owned(), "Not needed: your sites open without it".to_owned(), Tone::Off)
@@ -553,10 +696,17 @@ impl<'a> ResultIndex<'a> {
 
 pub fn note(n: &Note) -> String {
     match n {
-        Note::ReportSaved => "Report saved. Its folder is open.".to_owned(),
+        Note::ReportSaved => "Report saved.".to_owned(),
         Note::ReportCancelled => "Report cancelled.".to_owned(),
         Note::TestDone => "Connection test complete.".to_owned(),
+        Note::ScanDone => "Scan complete. Nothing was changed.".to_owned(),
+        Note::ScanStopped => "The scan ended early. Nothing was changed.".to_owned(),
+        Note::ScanCancelled => "Scan cancelled. Restored the previous state.".to_owned(),
         Note::TestCancelled => "Test cancelled. Restored the previous state.".to_owned(),
+        Note::MeasureDone => "Your Internet was measured.".to_owned(),
+        Note::MeasureStopped => "Measuring ended early.".to_owned(),
+        Note::MeasureCancelled => "Measuring cancelled. Restored the previous state.".to_owned(),
+        Note::MeasureOff => "The measurement is switched off at the moment.".to_owned(),
         Note::ReportFailed(e) => match win32_code(e) {
             Some(c) => format!("The report could not be written (error {c})."),
             None => "The report could not be written. See the logs.".to_owned(),
@@ -575,6 +725,7 @@ pub fn note(n: &Note) -> String {
         Note::Discovered(1) => "1 address found for review.".to_owned(),
         Note::Discovered(n) => format!("{n} addresses found for review."),
         Note::ProfileRefused(why) => (*why).to_owned(),
+        Note::Reopen => REOPEN.to_owned(),
         Note::Applied(n) => format!("{} applied. Connected again.", plural(*n, "change", "changes")),
         Note::Profile(news, name) => match news {
             ProfileNews::Used => format!("Profile: {name}"),
@@ -590,15 +741,21 @@ pub fn note(n: &Note) -> String {
 
 pub fn note_tone(n: &Note) -> Tone {
     match n {
-        Note::TestDone | Note::ReportSaved | Note::Applied(_) => Tone::Good,
+        Note::TestDone | Note::ScanDone | Note::MeasureDone | Note::ReportSaved | Note::Applied(_) => Tone::Good,
         Note::Profile(ProfileNews::Used | ProfileNews::Detected, _) => Tone::Busy,
         Note::Profile(ProfileNews::Deleted, _) => Tone::Error,
         Note::Profile(..) => Tone::Good,
-        Note::Discovered(0) | Note::TestCancelled | Note::ReportCancelled => Tone::Off,
-        Note::Discovered(_) => Tone::Busy,
-        Note::InvalidDns | Note::ProfileRefused(_) | Note::DiscoverFailed | Note::NotInstalled => {
-            Tone::Warning
+        Note::Discovered(0) | Note::TestCancelled | Note::ScanCancelled | Note::MeasureCancelled | Note::ReportCancelled => {
+            Tone::Off
         }
+        Note::Discovered(_) | Note::Reopen => Tone::Busy,
+        Note::InvalidDns
+        | Note::ProfileRefused(_)
+        | Note::DiscoverFailed
+        | Note::NotInstalled
+        | Note::ScanStopped
+        | Note::MeasureStopped
+        | Note::MeasureOff => Tone::Warning,
         Note::NotSaved | Note::Settings(_) | Note::ReportFailed(_) | Note::AutostartFailed => Tone::Error,
     }
 }
@@ -677,6 +834,8 @@ pub(super) mod tests {
             strategy: None,
             runtime: crate::auto::monitor::RuntimeStatus::default(),
             comparison: None,
+            method_scan: None,
+            speed: None,
             note: None,
             note_count: 0,
             profiles: vec!["Default".to_owned()],
@@ -722,6 +881,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_report_to_send_says_what_it_holds() {
+        let age = Duration::from_secs;
+        assert!(!report_state(None, None).1);
+        assert_eq!(report_state(Some((age(20), None)), None).0, "Made just now");
+        assert_eq!(report_state(Some((age(130), Some(7))), Some(7)).0, "Made 2 minutes ago, with your scan");
+        assert_eq!(report_state(Some((age(9000), None)), None).0, "Made more than an hour ago");
+        // A scan made since, or another one.
+        for with in [None, Some(6)] {
+            let (line, there) = report_state(Some((age(20), with)), Some(7));
+            assert!(there && line.contains("not in it"), "{line}");
+        }
+    }
+
+    #[test]
+    fn before_measuring_the_user_hears_what_it_costs_and_who_learns_what() {
+        let offer = measure_offer();
+        for said in ["up to 100 MB", "comes back as it was", "asks GitHub", "LibreSpeed", "sees your IP address"] {
+            assert!(offer.contains(said), "{said}: {offer}");
+        }
+        for s in &speed::SERVERS {
+            let place = s.name.rsplit(", ").next().unwrap();
+            assert!(offer.contains(place), "{place}");
+        }
+        assert_eq!(mbit(None), "–");
+        assert_eq!((mbit(Some(24_960)), mbit(Some(240)), mbit(Some(312_400))), ("25.0 Mbit/s".into(), "0.2 Mbit/s".into(), "312 Mbit/s".into()));
+    }
+
+    #[test]
     fn finds_the_win32_code() {
         assert_eq!(
             win32_code("cannot start the engine: WinDivertOpen failed: win32 error 1275"),
@@ -751,7 +938,7 @@ pub(super) mod tests {
     fn every_method_auto_tries_has_a_name() {
         for s in StrategyId::all() {
             let listed = METHODS.iter().any(|(id, ..)| id == s);
-            assert_eq!(listed, *s != StrategyId::HttpHost, "{s}");
+            assert!(listed, "{s}");
         }
     }
 
@@ -873,6 +1060,7 @@ pub(super) mod tests {
             (Phase::Stopping { restart: false }, "Disconnecting…", Tone::Busy, Action::None),
             (Phase::Testing(crate::compare::Stage::DnsOnly), "Testing…", Tone::Busy, Action::Cancel),
             (Phase::Diag { step: 1, total: 9 }, "Creating report…", Tone::Busy, Action::Cancel),
+            (Phase::Measuring(speed::FIRST), "Measuring…", Tone::Busy, Action::Cancel),
         ] {
             let f = face(&view(phase.clone()));
             assert_eq!((f.title, f.tone, f.action), (title, tone, action), "{phase:?}");

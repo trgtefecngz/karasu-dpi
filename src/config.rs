@@ -28,10 +28,35 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(from = "StrategyText")]
 pub enum StrategyChoice {
     #[default]
     Auto,
     Manual(StrategyId),
+}
+
+/// The choice as a settings file holds it. A method this version does not have (taken out, or from
+/// a later one) becomes Auto; it must not cost the file.
+#[derive(Deserialize)]
+#[serde(rename = "StrategyChoice")]
+enum StrategyText {
+    Auto,
+    Manual(String),
+}
+
+impl From<StrategyText> for StrategyChoice {
+    fn from(t: StrategyText) -> StrategyChoice {
+        match t {
+            StrategyText::Auto => StrategyChoice::Auto,
+            StrategyText::Manual(id) => id.parse().map_or_else(
+                |_| {
+                    tracing::warn!("a DPI method in the config is unknown here; using Auto");
+                    StrategyChoice::Auto
+                },
+                StrategyChoice::Manual,
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -663,6 +688,21 @@ mod tests {
         let cfg = Config::load_or_default(&path);
         assert_eq!(cfg, Config::default());
         assert_eq!(cfg.mode, Mode::Targeted);
+    }
+
+    #[test]
+    fn a_method_that_is_gone_becomes_auto_and_costs_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let text = "mode = 'General'\n[strategy]\nManual = 'http-host'\n\
+                    [[profiles]]\nname = 'Home'\n[profiles.settings.strategy]\nManual = 'http-host'\n";
+        std::fs::write(&path, text).unwrap();
+        let (c, trouble) = Config::load(&path);
+        assert_eq!(trouble, None);
+        assert_eq!((c.mode, c.strategy), (Mode::General, StrategyChoice::Auto));
+        assert_eq!(c.profiles.len(), 1);
+        std::fs::write(&path, "[strategy]\nManual = 'split1'\n").unwrap();
+        assert_eq!(Config::load(&path).0.strategy, StrategyChoice::Manual(StrategyId::Split1));
     }
 
     #[test]

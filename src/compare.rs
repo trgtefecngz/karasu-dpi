@@ -19,6 +19,7 @@ use crate::cli::ProbeResult;
 use crate::config::{Config, DnsChoice, Mode, StrategyChoice};
 use crate::dns::intercept::ResolverReadiness;
 use crate::engine::{EngineOptions, StrategyId};
+use crate::method_scan::MethodScan;
 use crate::health::{self, DnsSeen, Internet, Line};
 use crate::net::isp::{self, IspInfo};
 use crate::sites::{self, Exam};
@@ -567,7 +568,15 @@ fn ask_all(prober: &dyn Prober, hosts: &[(String, bool)], timeout: Duration) -> 
 /// The short report the user can paste into a message. The sites the user put on the list are
 /// numbered instead of named, and everything goes through the same masking as the full report.
 /// `code` is the [report code](crate::report_code).
-pub fn report(cfg: &Config, c: Option<&Comparison>, state: &str, windows: &str, code: Option<&str>) -> String {
+pub fn report(
+    cfg: &Config,
+    c: Option<&Comparison>,
+    scan: Option<&MethodScan>,
+    speed: Option<Option<&crate::speed::Speed>>,
+    state: &str,
+    windows: &str,
+    code: Option<&str>,
+) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "Karasu DPI {} connection report", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(s, "Report code: {} (random; links reports from the same PC)", code.unwrap_or(crate::report_code::NONE));
@@ -596,10 +605,28 @@ pub fn report(cfg: &Config, c: Option<&Comparison>, state: &str, windows: &str, 
     if let Some(text) = c.and_then(Comparison::internet_sentence) {
         let _ = writeln!(s, "Internet:    {text}");
     }
-    let Some(c) = c else {
-        s.push_str("Connection test: not run\n");
-        return crate::diag::redact(&s);
-    };
+    match c {
+        Some(c) => comparison(&mut s, c),
+        None => s.push_str("Connection test: not run\n"),
+    }
+    match scan {
+        Some(scan) => {
+            let _ = write!(s, "\nScan of the methods\n{}", scan.report(crate::auto::cache::now_secs()));
+        }
+        None => s.push_str("\nScan of the methods: not run\n"),
+    }
+    // `None`: the build does not offer it, and the summary says nothing of it.
+    match speed {
+        Some(Some(speed)) => {
+            let _ = write!(s, "\nMeasure my Internet\n{}", speed.report());
+        }
+        Some(None) => s.push_str("\nMeasure my Internet: not run\n"),
+        None => {}
+    }
+    crate::diag::redact(&s)
+}
+
+fn comparison(s: &mut String, c: &Comparison) {
     let _ = match c.dns {
         DnsOutcome::Off => writeln!(s, "Secure DNS:  off"),
         DnsOutcome::Unknown => writeln!(s, "Secure DNS:  no result"),
@@ -663,7 +690,6 @@ pub fn report(cfg: &Config, c: Option<&Comparison>, state: &str, windows: &str, 
     if c.left_out > 0 {
         let _ = writeln!(s, "{} more sites were not measured.", c.left_out);
     }
-    crate::diag::redact(&s)
 }
 
 pub fn skip_reason(why: &Skip) -> &'static str {
@@ -791,7 +817,7 @@ mod tests {
         assert_eq!(c.internet_sentence().unwrap(), "Your Internet works.");
         let (c, _) = go(|w| w.offline = true, &cfg, None);
         assert!(c.internet_sentence().unwrap().contains("nothing answered"));
-        let text = report(&cfg, Some(&c), "Not connected", "Windows 11", None);
+        let text = report(&cfg, Some(&c), None, Some(None), "Not connected", "Windows 11", None);
         assert!(text.contains("Internet:    There is a problem with your Internet"), "{text}");
     }
 
@@ -814,9 +840,9 @@ mod tests {
     fn secure_dns_without_lookups_is_said_in_the_summary() {
         let cfg = Config::default();
         let (c, _) = go(|w| w.dns_quiet = true, &cfg, Some(StrategyId::Disorder));
-        assert!(report(&cfg, Some(&c), "Connected", "Windows 11", None).contains(health::QUIET));
+        assert!(report(&cfg, Some(&c), None, Some(None), "Connected", "Windows 11", None).contains(health::QUIET));
         let (c, _) = go(|_| {}, &cfg, Some(StrategyId::Disorder));
-        let text = report(&cfg, Some(&c), "Connected", "Windows 11", None);
+        let text = report(&cfg, Some(&c), None, Some(None), "Connected", "Windows 11", None);
         assert!(!text.contains(health::QUIET) && text.contains("DNS lookups: seen 40, answered 38, passed on to the system 2"), "{text}");
     }
 
@@ -893,7 +919,7 @@ mod tests {
         }
         cfg.sites[0].set_label("My clinic");
         let (c, _) = go(|_| {}, &cfg, Some(StrategyId::Disorder));
-        let text = report(&cfg, Some(&c), "Connected", "Windows 11", Some("K7F3-Q2MD"));
+        let text = report(&cfg, Some(&c), None, Some(None), "Connected", "Windows 11", Some("K7F3-Q2MD"));
         assert!(text.contains("\nReport code: K7F3-Q2MD (random"), "{text}");
         for private in ["private.example", "imgur", "clinic", "secret.example", "token"] {
             assert!(!text.contains(private), "{private} in:\n{text}");
@@ -901,7 +927,14 @@ mod tests {
         for part in ["[custom-domain-1]", "[custom-domain-2]", "Discord", "8 / 8 open", "disorder", "secure DNS custom"] {
             assert!(text.contains(part), "{part} not in:\n{text}");
         }
-        let text = report(&cfg, None, "Not connected", "Windows 11", None);
+        let text = report(&cfg, None, None, Some(None), "Not connected", "Windows 11", None);
         assert!(text.contains("not run") && text.contains("Report code: none"), "{text}");
+        assert!(text.contains("Measure my Internet: not run"), "{text}");
+        // A build that does not offer the measurement does not speak of it, even with a result.
+        let speed = crate::speed::Speed::switched_off(Mode::Targeted);
+        let with = report(&cfg, None, None, Some(Some(&speed)), "Not connected", "Windows 11", None);
+        assert!(with.contains("Measure my Internet\nResult:"), "{with}");
+        let without = report(&cfg, None, None, None, "Not connected", "Windows 11", None);
+        assert!(!without.contains("Measure") && !without.contains("measurement"), "{without}");
     }
 }

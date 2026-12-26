@@ -566,6 +566,12 @@ try {
     if ($OnlyAuto) {
         # 9. only the Auto scenario (see the header)
         Test-AutoBypass $baseAny
+        # The new methods, each against a box it is made for.
+        $baseField = Test-Baseline '10. baseline: sim field-no-decoys, no engine (TCP)' 'field-no-decoys' $true
+        Test-Bypass '10a. field-no-ttl + overlap / targeted' 'overlap' 'targeted' 'field-no-ttl' $baseField $true
+        Test-Bypass '10b. field-no-ttl + fake-seq / targeted' 'fake-seq' 'targeted' 'field-no-ttl' $baseField $true
+        Test-Bypass '10c. field-no-decoys + overlap-reversed / targeted' 'overlap-reversed' 'targeted' 'field-no-decoys' $baseField $true
+        Test-Bypass '10d. field-plain + fake-copy / targeted' 'fake-copy' 'targeted' 'field-plain' $baseField $true
     } else {
     # 3 and 4. strategies in both modes against any-segment
     foreach ($mode in @('targeted', 'general')) {

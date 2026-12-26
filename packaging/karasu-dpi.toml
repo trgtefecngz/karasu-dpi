@@ -8,7 +8,7 @@
 id = "karasu-dpi"
 name = "Karasu DPI"
 publisher = "Karasu"
-version = "26.12.3"
+version = "26.12.4"
 exe = "karasu-dpi.exe"
 # Locked for as long as the app runs.
 lock = "KarasuDPI/instance/tray.lock"

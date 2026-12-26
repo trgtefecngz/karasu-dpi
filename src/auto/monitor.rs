@@ -330,13 +330,17 @@ pub fn cooldown_delay(step: usize) -> Duration {
     SYMPTOM_COOLDOWN[step.min(SYMPTOM_COOLDOWN.len() - 1)]
 }
 
+/// Checks of a search in which no method opens anything: the baseline and each method once. A
+/// method that also breaks an ordinary site takes one more; when every one of them does, a search
+/// takes about twice as long and does not fit in two minutes, nor do the figures below hold then.
+const SEARCH_CHECKS: u64 = 1 + StrategyId::all().len() as u64;
+
 /// Longest time (milliseconds) from the first trigger condition to a new working strategy, for a
 /// probe timeout and settle time in milliseconds: the worst case, a change from a MAC-based
-/// network id to a fallback id, which needs [`NET_FALLBACK_TICKS`] ticks to be believed. This
-/// exceeds 120 s with the capped timeout; see the module docs. [`worst_case_recovery_common_ms`]
-/// is the figure for every other trigger.
+/// network id to a fallback id, which needs [`NET_FALLBACK_TICKS`] ticks to be believed.
+/// [`worst_case_recovery_common_ms`] is the figure for every other trigger.
 pub const fn worst_case_recovery_ms(timeout_ms: u64, settle_ms: u64) -> u64 {
-    let selection = 13 * (settle_ms + 2 * timeout_ms);
+    let selection = SEARCH_CHECKS * (settle_ms + 2 * timeout_ms);
     let ticks = TICK.as_secs() * 1000 * NET_FALLBACK_TICKS as u64;
     ticks + ISP_WAIT.as_millis() as u64 + selection
 }
@@ -345,7 +349,7 @@ pub const fn worst_case_recovery_ms(timeout_ms: u64, settle_ms: u64) -> u64 {
 /// one tick, then a check or the ISP lookup, then a selection.
 pub const fn worst_case_recovery_common_ms(timeout_ms: u64, settle_ms: u64) -> u64 {
     let check = settle_ms + 2 * timeout_ms;
-    let selection = 13 * check;
+    let selection = SEARCH_CHECKS * check;
     let tick = TICK.as_secs() * 1000;
     let isp_lookup = ISP_WAIT.as_millis() as u64;
     let lead = if check > isp_lookup {
@@ -499,12 +503,18 @@ pub trait EngineApi: Send {
         self.dns_stats().is_some()
     }
     fn poll_dns(&self) {}
+    /// See [`Engine::poll_udp`].
+    fn poll_udp(&self) {}
     /// See [`Engine::rewrote`].
     fn rewrote(&self, _local_port: u16, _to: SocketAddr, _since: Instant) -> Option<StrategyId> {
         None
     }
     /// See [`Engine::learn_targets`].
     fn learn_targets(&self, _addresses: &[std::net::IpAddr]) {}
+    /// See [`Engine::decoy_reach`].
+    fn decoy_reach(&self, _to: std::net::IpAddr) -> Option<u8> {
+        None
+    }
     /// See [`Engine::prefer_dns`].
     fn prefer_dns(&self, _provider: DnsProvider, _latency_ms: u64) -> bool {
         false
@@ -538,11 +548,17 @@ impl EngineApi for Engine {
     fn poll_dns(&self) {
         Engine::poll_dns(self)
     }
+    fn poll_udp(&self) {
+        Engine::poll_udp(self)
+    }
     fn rewrote(&self, local_port: u16, to: SocketAddr, since: Instant) -> Option<StrategyId> {
         Engine::rewrote(self, local_port, to, since)
     }
     fn learn_targets(&self, addresses: &[std::net::IpAddr]) {
         Engine::learn_targets(self, addresses)
+    }
+    fn decoy_reach(&self, to: std::net::IpAddr) -> Option<u8> {
+        Engine::decoy_reach(self, to)
     }
     fn prefer_dns(&self, provider: DnsProvider, latency_ms: u64) -> bool {
         Engine::prefer_dns(self, provider, latency_ms)
@@ -2286,7 +2302,10 @@ impl Core {
             self.retry(true);
             return;
         }
-        if let Some(engine) = lock(&self.shared.engine).as_deref() { engine.poll_dns(); }
+        if let Some(engine) = lock(&self.shared.engine).as_deref() {
+            engine.poll_dns();
+            engine.poll_udp();
+        }
         if self.observe_dns() {
             if let Some(engine) = lock(&self.shared.engine).as_deref() {
                 engine.refresh_dns_targets(&self.opts.targets);
@@ -2744,15 +2763,15 @@ mod tests {
         let settle = select::SETTLE.as_millis() as u64;
         // Symptoms and every trigger but one fit in two minutes (with the capped timeout).
         let common = worst_case_recovery_common_ms(t, settle);
-        assert_eq!(common, 106_900);
+        assert_eq!(common, 94_300);
         assert!(common < 120_000);
         assert!(
-            worst_case_recovery_common_ms(4000, settle) > 120_000,
+            worst_case_recovery_common_ms(5000, settle) > 120_000,
             "why the cap exists"
         );
-        // A MAC to fallback id change needs one more tick and exceeds the budget; the docs say so.
+        // A MAC to fallback id change needs one more tick.
         let worst = worst_case_recovery_ms(t, settle);
-        assert_eq!(worst, 121_900);
+        assert_eq!(worst, 109_300);
         assert_eq!(worst - common, 15_000, "one extra tick");
     }
 

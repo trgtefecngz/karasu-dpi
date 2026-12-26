@@ -567,6 +567,12 @@ pub struct Deps {
     pub line: Arc<dyn Line>,
     /// What Secure DNS saw in the last connection of the app.
     pub last_dns: Option<DnsSeen>,
+    /// The last Scan the user has made.
+    pub last_scan: Option<Arc<crate::method_scan::MethodScan>>,
+    /// The last "Measure my Internet" of the app.
+    pub last_speed: Option<Arc<crate::speed::Speed>>,
+    /// Is the measurement part of this build? If not, the report does not speak of it.
+    pub speed_offered: bool,
     /// Per-probe timeout of the matrix.
     pub probe_timeout: Duration,
     /// Wait after changing the engine before probing.
@@ -587,6 +593,9 @@ impl Deps {
             code_file: paths::report_code_path(),
             line: Arc::new(health::SystemLine),
             last_dns: None,
+            last_scan: None,
+            last_speed: None,
+            speed_offered: crate::speed::OFFERED,
             probe_timeout: probe_timeout.min(crate::auto::monitor::PROBE_TIMEOUT),
             settle: crate::auto::select::SETTLE,
             budget: BUDGET,
@@ -742,14 +751,14 @@ struct Reach {
 }
 
 #[derive(Debug, Clone)]
-struct Cell {
-    host: String,
-    control: bool,
-    result: ProbeResult,
-    ms: u128,
+pub(crate) struct Cell {
+    pub(crate) host: String,
+    pub(crate) control: bool,
+    pub(crate) result: ProbeResult,
+    pub(crate) ms: u128,
     /// The large-hello probe (browser-sized hello); `None` for control hosts, which only get the
     /// normal probe.
-    large: Option<(ProbeResult, u128)>,
+    pub(crate) large: Option<(ProbeResult, u128)>,
 }
 
 #[derive(Debug, Clone)]
@@ -760,6 +769,8 @@ enum RowState {
         skipped: Vec<String>,
         /// ClientHellos the engine rewrote during this row.
         modified: u64,
+        /// Hellos that began unchanged because the address was not known.
+        late: u64,
     },
     Skipped(String),
 }
@@ -842,6 +853,8 @@ impl MatrixRow {
 
 struct Matrix {
     rows: Vec<MatrixRow>,
+    /// Everything once more, the last row first, as far as there was time.
+    again: Vec<MatrixRow>,
     /// Why the matrix did not run at all.
     note: Option<String>,
     /// Counters of its engine, and how long that ran.
@@ -901,7 +914,13 @@ fn recommend(m: &Matrix) -> String {
     // The first of the best, in the order tried for this ISP, as Auto does it.
     let mut best: Option<(StrategyId, usize)> = None;
     for row in &m.rows {
-        let score = row.score(&base);
+        // What opened in one round only is not relied on.
+        let again = m.again.iter().find(|r| r.strategy == row.strategy && r.complete());
+        if again.is_none() && m.again.iter().any(|r| r.strategy.is_some()) && best.is_some() {
+            // One that was measured twice comes before one that was not.
+            continue;
+        }
+        let score = again.map_or(usize::MAX, |r| r.score(&base)).min(row.score(&base));
         if let Some(s) = row.strategy {
             if score > best.map_or(0, |(_, n)| n) {
                 best = Some((s, score));
@@ -948,12 +967,12 @@ fn dns_label(d: &DnsChoice) -> &'static str {
 }
 
 /// A host of the user's list, and how the report calls it.
-struct Asked {
-    host: String,
+pub(crate) struct Asked {
+    pub(crate) host: String,
     /// The host itself, or "own site 1" when the user put the site on the list: those names are
     /// private.
-    label: String,
-    own: bool,
+    pub(crate) label: String,
+    pub(crate) own: bool,
 }
 
 /// What is tested: the sites Auto is judged by. Without any, the first prefilled one.
@@ -1120,6 +1139,22 @@ fn matrix_section(m: &Matrix, mode: Mode) -> String {
     if let Some(n) = &m.note {
         let _ = writeln!(s, "NOT RUN: {n}");
     }
+    s + &matrix_rows(m)
+}
+
+/// The second round, in the format of the first.
+fn second_round(m: &mut Matrix) -> String {
+    let missing = m.rows.len() - m.again.len();
+    let rows = std::mem::take(&mut m.again);
+    let mut s = "Everything once more, the last row first. What differs from the first round changed by itself.\n".to_owned();
+    if missing > 0 {
+        let _ = writeln!(s, "{missing} rows were not measured again: time budget reached.");
+    }
+    s + &matrix_rows(&Matrix { rows, again: Vec::new(), note: None, stats: None })
+}
+
+fn matrix_rows(m: &Matrix) -> String {
+    let mut s = String::new();
     let base = m.baseline().unwrap_or_default();
     for row in &m.rows {
         match &row.state {
@@ -1129,6 +1164,7 @@ fn matrix_section(m: &Matrix, mode: Mode) -> String {
             RowState::Probed {
                 cells,
                 modified,
+                late,
                 skipped,
             } => {
                 let broken = row.broken_controls(&base.controls);
@@ -1172,6 +1208,13 @@ fn matrix_section(m: &Matrix, mode: Mode) -> String {
                         c.host,
                         c.result.to_string(),
                         c.ms
+                    );
+                }
+                if *late > 0 {
+                    // Two reports can only be compared when this is the same in both.
+                    let _ = writeln!(
+                        s,
+                        "    {late} large hellos began unchanged: nothing had told whose address it was"
                     );
                 }
                 for label in skipped {
@@ -1234,8 +1277,8 @@ fn counters_section(m: &Matrix, cfg: &Config) -> String {
         Some((st, dns, _)) => {
             let _ = writeln!(
                 s,
-                "seen={} modified={} passed={} errors={} rst_after_hello={} hello_retransmits={} quic_dropped={} udp_fakes={}",
-                st.seen, st.modified, st.passed, st.errors, st.rst_after_hello, st.hello_retransmits, st.quic_dropped, st.udp_fakes
+                "seen={} modified={} passed={} errors={} rst_after_hello={} hello_retransmits={} late_starts={} quic_dropped={} udp_fakes={}",
+                st.seen, st.modified, st.passed, st.errors, st.rst_after_hello, st.hello_retransmits, st.late_starts, st.quic_dropped, st.udp_fakes
             );
             if let Some(d) = dns {
                 let _ = writeln!(
@@ -1252,8 +1295,9 @@ fn counters_section(m: &Matrix, cfg: &Config) -> String {
     s
 }
 
-fn header(stamp: &str, code: Option<&str>) -> String {
+fn header(stamp: &str, code: Option<&str>, speed_offered: bool) -> String {
     let code = code.unwrap_or(crate::report_code::NONE);
+    let speed = if speed_offered { " your last speed measurement," } else { "" };
     format!(
         "Karasu DPI diagnostics report\n\
          Created: {stamp} (local time)\n\
@@ -1265,7 +1309,7 @@ fn header(stamp: &str, code: Option<&str>) -> String {
          Included: how well your Internet connection works, whether a VPN or another DPI tool runs,\n\
          app and Windows version, whether the app is elevated, whether the driver loads,\n\
          your ISP name and ASN, the main settings, a comparison of DNS answers, which strategy gets\n\
-         through, packet counters and the last {LOG_LINES} lines of the log.\n\
+         through, your last Scan (own sites numbered, not named),{speed} packet counters and the last {LOG_LINES} lines of the log.\n\
          Not included: your public IP address, network id, MAC address, gateway address, files, or\n\
          anything you typed. User name, computer name, IP and MAC addresses and links are masked\n\
          automatically (in the DNS comparison the ISP's answer is shown on purpose).\n\
@@ -1275,8 +1319,8 @@ fn header(stamp: &str, code: Option<&str>) -> String {
     )
 }
 
-fn assemble(stamp: &str, code: Option<&str>, sections: &[Section]) -> String {
-    let mut out = header(stamp, code);
+fn assemble(stamp: &str, code: Option<&str>, speed_offered: bool, sections: &[Section]) -> String {
+    let mut out = header(stamp, code, speed_offered);
     for (n, sec) in sections.iter().enumerate() {
         let _ = writeln!(out, "== {}. {} ==", n + 1, sec.title);
         let body = if sec.mask {
@@ -1296,7 +1340,7 @@ fn assemble(stamp: &str, code: Option<&str>, sections: &[Section]) -> String {
 /// Probe one batch of hosts at once; the order of `hosts` is kept. Each probe host gets the normal
 /// probe and the large-hello probe (at the same time); controls only the normal one. A
 /// panicking probe counts as `Timeout`.
-fn probe_batch(
+pub(crate) fn probe_batch(
     prober: &dyn Prober,
     hosts: &[Asked],
     controls: &[String],
@@ -1381,6 +1425,7 @@ fn skipped_matrix(
         .collect();
     Matrix {
         rows,
+        again: Vec::new(),
         note: Some(why.to_owned()),
         stats: None,
     }
@@ -1433,13 +1478,17 @@ fn run_matrix(
     };
     let ran = Instant::now();
     let row_cost = deps.settle + deps.probe_timeout + Duration::from_secs(2);
-    let mut rows = Vec::new();
-    for (strategy, label) in &labels {
+    let (mut rows, mut again) = (Vec::new(), Vec::new());
+    for (n, (strategy, label)) in labels.iter().chain(labels.iter().rev()).enumerate() {
         if deps.cancelled() {
             break;
         }
-        st.tick(&format!("Testing {label}"), progress);
+        let second = n >= labels.len();
+        st.tick(&format!("Testing {label}{}", if second { " again" } else { "" }), progress);
         if started.elapsed() + row_cost > deps.budget {
+            if second {
+                continue;
+            }
             rows.push(MatrixRow {
                 label: label.clone(),
                 strategy: *strategy,
@@ -1457,7 +1506,7 @@ fn run_matrix(
         }
         engine.set_options(opts);
         std::thread::sleep(deps.settle);
-        let before = engine.stats().modified;
+        let before = engine.stats();
         let mut cells = Vec::new();
         let mut tested = 0;
         for batch in hosts.chunks(HOSTS_PER_BATCH) {
@@ -1478,13 +1527,16 @@ fn run_matrix(
             tested += batch.len();
         }
         let skipped = hosts[tested..].iter().map(|a| a.label.clone()).collect();
-        let modified = engine.stats().modified.saturating_sub(before);
-        rows.push(MatrixRow {
+        let after = engine.stats();
+        let modified = after.modified.saturating_sub(before.modified);
+        let late = after.late_starts.saturating_sub(before.late_starts);
+        if second { &mut again } else { &mut rows }.push(MatrixRow {
             label: label.clone(),
             strategy: *strategy,
             state: RowState::Probed {
                 cells,
                 modified,
+                late,
                 skipped,
             },
         });
@@ -1493,6 +1545,7 @@ fn run_matrix(
     drop(engine); // stops the engine; traffic is back to normal before the report is written
     Matrix {
         rows,
+        again,
         note: None,
         stats,
     }
@@ -1508,8 +1561,8 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
 
     // Rows: the baseline plus every strategy, in the order auto-select would try them.
     let mut st = Stepper { step: 1, total: 0 };
-    // total = 5 fixed steps + matrix rows + the final write
-    let rows_n = 1 + candidate_order(None, None).len();
+    // total = 5 fixed steps + matrix rows, twice + the final write
+    let rows_n = 2 * (1 + candidate_order(None, None).len());
     st.total = 6 + rows_n;
 
     st.tick("Checking the Internet connection", progress);
@@ -1668,7 +1721,7 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
     let known = isp_result.as_ref().ok().and_then(|i| i.known);
     let candidates = candidate_order(None, known);
     deps.bail_if_cancelled()?;
-    let matrix = run_matrix(
+    let mut matrix = run_matrix(
         deps,
         cfg,
         &candidates,
@@ -1683,11 +1736,37 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
         body: matrix_section(&matrix, cfg.mode),
         mask: true,
     });
+    let advice = recommend(&matrix);
+    if !matrix.again.is_empty() {
+        sections.push(Section {
+            title: "Strategy matrix, second round",
+            body: second_round(&mut matrix),
+            mask: true,
+        });
+    }
     sections.push(Section {
         title: "Recommended strategy",
-        body: format!("{}\n", recommend(&matrix)),
+        body: format!("{advice}\n"),
         mask: true,
     });
+    sections.push(Section {
+        title: "Last Scan of the methods",
+        body: deps.last_scan.as_ref().map_or_else(
+            || "not run since the app was started, or made with other settings\n".to_owned(),
+            |scan| scan.report(crate::auto::cache::now_secs()),
+        ),
+        mask: true,
+    });
+    if deps.speed_offered {
+        sections.push(Section {
+            title: "Last measurement of the Internet",
+            body: deps.last_speed.as_ref().map_or_else(
+                || "not run since the app was started, or made with other settings\n".to_owned(),
+                |speed| speed.report(),
+            ),
+            mask: true,
+        });
+    }
     sections.push(Section {
         title: "QUIC / UDP and engine counters",
         body: counters_section(&matrix, cfg) + &dns_seen_lines(&matrix, deps.last_dns.as_ref()),
@@ -1717,7 +1796,7 @@ pub fn run(deps: &Deps, cfg: &Config, progress: &mut dyn FnMut(&Progress)) -> Re
 
     st.tick("Writing the report", progress);
     let code = crate::report_code::load_or_create(&deps.code_file);
-    let text = assemble(&stamp, code.as_deref(), &sections);
+    let text = assemble(&stamp, code.as_deref(), deps.speed_offered, &sections);
     let path = write_report(&deps.out_dir, &stamp, &text)?;
     if let Err(e) = prune_reports(&deps.out_dir, KEEP_REPORTS) {
         tracing::warn!("cannot prune old reports: {e:#}");
@@ -1964,12 +2043,14 @@ mod tests {
                 state: RowState::Probed {
                     cells,
                     modified: 1,
+                    late: 0,
                     skipped: Vec::new(),
                 },
             }
         });
         Matrix {
             rows: rows.collect(),
+            again: Vec::new(),
             note: None,
             stats: None,
         }
@@ -1982,6 +2063,11 @@ mod tests {
         let r = |rows: &[(Option<StrategyId>, &[ProbeResult], ProbeResult)]| {
             recommend(&matrix_of(rows))
         };
+        // A method that opened in the first round only gives way to one that opened in both.
+        let first = [(None, &[N, N][..], Y), (Some(Split1), &[Y, Y][..], Y), (Some(Overlap), &[Y, Y][..], Y)];
+        let mut m = matrix_of(&first);
+        m.again = matrix_of(&[(None, &[N, N], Y), (Some(Split1), &[N, Y], Y), (Some(Overlap), &[Y, Y], Y)]).rows;
+        assert!(recommend(&m).starts_with("overlap "), "{}", recommend(&m));
         // Open, and one that no method can reach.
         assert!(r(&[(None, &[Y, NoConnect], Y)]).starts_with("No strategy needed"));
         let all = r(&[
@@ -2019,12 +2105,19 @@ mod tests {
         env.system
             .insert("secret.example".into(), ip("198.51.100.77"));
         env.doh.insert("secret.example".into(), ip("198.51.100.78"));
-        let d = deps(env, dir.path());
+        let mut d = deps(env, dir.path());
         let mut cfg = Config::default();
         sites::add(&mut cfg.sites, "hidden.example").unwrap();
         sites::add(&mut cfg.sites, "secret.example").unwrap();
+        cfg.sites[0].set_label("My clinic");
+        let world = crate::app::fake::World::new(Duration::ZERO);
+        let scan = crate::method_scan::run(world.method_scan_deps(), &cfg, &AtomicBool::new(false), &mut |_, _| {});
+        d.last_scan = scan.map(Arc::new);
         let text = read(&run(&d, &cfg, &mut |_| {}).unwrap());
-        for private in ["secret.example", "hidden.example", "198.51.100.77"] {
+        let scan = text.split(". Last Scan of the methods ==").nth(1).unwrap();
+        assert!(scan.contains("own site 2") && scan.contains("Box:         plain=reset"), "{text}");
+        assert!(text.contains(". Strategy matrix, second round =="), "{text}");
+        for private in ["secret.example", "hidden.example", "clinic", "198.51.100.77"] {
             assert!(!text.contains(private), "{private} in:\n{text}");
         }
         assert!(
@@ -2265,6 +2358,9 @@ mod tests {
             code_file: dir.join("data").join("report-code.txt"),
             line: Arc::new(crate::app::fake::World::new(Duration::ZERO)),
             last_dns: None,
+            last_scan: None,
+            last_speed: None,
+            speed_offered: true,
             probe_timeout: Duration::from_millis(50),
             settle: Duration::ZERO,
             budget: BUDGET,
@@ -2339,7 +2435,7 @@ mod tests {
         // Header, the recommendation read from the matrix, and progress that ends at the last step.
         assert!(text.contains("Not included: your public IP address"));
         assert!(text.contains("== 1. Internet connection without the app ==\nVerdict:     Your Internet works. "), "{text}");
-        assert!(text.contains("== 8. Recommended strategy =="), "{text}");
+        assert!(text.contains("== 9. Recommended strategy =="), "{text}");
         assert!(text.contains("disorder (the first strategy"), "{text}");
         assert!(text.contains("AS64500") && text.contains("Example Telecom"));
         assert_eq!(steps.first().unwrap().step, 1);
@@ -2362,6 +2458,21 @@ mod tests {
         let text = read(&run(&d, &Config::default(), &mut |_| {}).unwrap());
         assert!(text.contains("Lookups while last connected: seen 0, answered 0, passed on to the system 0, watched for 10 min"), "{text}");
         assert!(text.contains(health::QUIET));
+    }
+
+    #[test]
+    fn a_build_without_the_measurement_does_not_speak_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = deps(MockEnv::new(), dir.path());
+        let report = |d: &Deps| read(&run(d, &Config::default(), &mut |_| {}).unwrap());
+        let text = report(&d);
+        assert!(text.contains("Last measurement of the Internet") && text.contains("your last speed measurement,"), "{text}");
+        d.speed_offered = false;
+        // Even one that is there is left out.
+        d.last_speed = Some(Arc::new(crate::speed::Speed::switched_off(crate::config::Mode::Targeted)));
+        let text = report(&d).to_lowercase();
+        assert!(!text.contains("measurement of the internet") && !text.contains("speed measurement"), "{text}");
+        assert!(!text.contains("switched off at the moment"), "{text}");
     }
 
     #[test]
@@ -2425,22 +2536,23 @@ mod tests {
             "config changed"
         );
         let w = world.lock().unwrap();
-        // One engine, every strategy once (baseline paused first), then stopped.
+        // One engine, every strategy twice (baseline paused first), then stopped.
         assert_eq!(w.engines_started, 1);
         assert_eq!(w.engines_stopped, 1, "engine must be stopped at the end");
-        assert_eq!(w.calls.len(), 7, "{:?}", w.calls);
+        assert_eq!(w.calls.len(), 2 * (1 + StrategyId::all().len()), "{:?}", w.calls);
         assert!(
             w.calls[0].ends_with(":true"),
             "baseline is paused: {:?}",
             w.calls
         );
-        assert!(w.calls[1..].iter().all(|c| c.ends_with(":false")));
+        // The second round goes backwards, so the baseline is last as well.
+        let (last, rest) = w.calls[1..].split_last().unwrap();
+        assert!(rest.iter().all(|c| c.ends_with(":false")) && last.ends_with(":true"));
         let tried: BTreeSet<&str> = w.calls[1..]
             .iter()
             .map(|c| c.split(':').next().unwrap())
             .collect();
-        assert_eq!(tried.len(), 6);
-        assert!(!tried.contains("http-host"));
+        assert_eq!(tried.len(), StrategyId::all().len());
         // Only the report was added to the reports folder.
         assert_eq!(std::fs::read_dir(&out).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count(), 1);
     }
@@ -2525,8 +2637,8 @@ mod tests {
             sites::add(&mut cfg.sites, &format!("private{i}.example")).unwrap();
         }
         let text = read(&run(&d, &cfg, &mut |_| {}).unwrap());
-        // One DNS comparison and one cell in each of seven matrix rows.
-        assert_eq!(text.matches("own site 25 ").count(), 8, "{text}");
+        // One DNS comparison and one cell in each matrix row of both rounds.
+        assert_eq!(text.matches("own site 25 ").count(), 1 + 2 * (1 + StrategyId::all().len()), "{text}");
         assert!(!text.contains("private0.example"));
         assert!(!text.contains("measurements are incomplete"));
     }

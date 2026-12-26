@@ -1,0 +1,59 @@
+name: Send a report / Rapor gönder
+description: What opened and what stayed closed on your Internet line. / Hattında ne açıldı, ne kapalı kaldı.
+title: "Report: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Everybody can read what you write and attach here, and your GitHub name stands beside it.
+        **Open the report file and read it before you attach it.** Karasu DPI sent nothing: only what you put here yourself is shared.
+
+        **Bu sayfa herkese açıktır.** Buraya yazdığını ve eklediğini herkes okuyabilir, yanında GitHub adın görünür.
+        **Rapor dosyasını eklemeden önce aç ve oku.** Karasu DPI hiçbir şey göndermedi: yalnız senin buraya koydukların paylaşılır.
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Internet provider / İnternet sağlayıcın
+      options:
+        - Türk Telekom
+        - Superonline
+        - Turkcell
+        - Vodafone
+        - TurkNet
+        - Kablonet
+        - Another one / Başka
+    validations:
+      required: true
+  - type: dropdown
+    id: line
+    attributes:
+      label: Kind of connection / Bağlantı türü
+      options:
+        - Home / Ev
+        - Mobile, or shared from a phone / Mobil ya da telefondan paylaşım
+        - Work, school or public Wi-Fi / İş, okul ya da ortak Wi-Fi
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What opened, and what did not? / Ne açıldı, ne açılmadı?
+      placeholder: |
+        For example: Discord opens in the browser, the program stays at "Connecting".
+        Örnek: Discord tarayıcıda açılıyor, programı "Bağlanıyor" ekranında kalıyor.
+    validations:
+      required: true
+  - type: textarea
+    id: file
+    attributes:
+      label: Report file / Rapor dosyası
+      description: |
+        Drag the file `karasu-diag-….txt` into this box. The app shows it in its folder.
+        `karasu-diag-….txt` dosyasını bu kutuya sürükle. Uygulama onu klasöründe gösterir.
+  - type: checkboxes
+    id: public
+    attributes:
+      label: Before you send / Göndermeden önce
+      options:
+        - label: I have read the file, and I know that this page is public. / Dosyayı okudum ve bu sayfanın herkese açık olduğunu biliyorum.
+          required: true

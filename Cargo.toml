@@ -1,6 +1,6 @@
 [package]
 name = "karasu-dpi"
-version = "26.12.3"
+version = "26.12.4"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Windows tray DPI-bypass app"

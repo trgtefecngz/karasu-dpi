@@ -6,9 +6,13 @@ pub mod stats;
 pub mod strategy;
 pub mod targets;
 pub mod udp;
+#[cfg(test)]
+pub(crate) mod wire_test;
+#[cfg(test)]
+mod weak_test;
 
 pub use stats::StatsSnapshot;
-pub use strategy::StrategyId;
+pub use strategy::{Standing, StrategyId};
 
 use crate::config::{DnsChoice, DnsProvider, Mode};
 
@@ -34,6 +38,9 @@ pub struct EngineOptions {
     /// Pass-through: every packet is re-injected unchanged (DNS interception keeps working).
     /// Used by auto-select to measure the network without a strategy.
     pub paused: bool,
+    /// Keep resets from this server's port 443 to ourselves. Only for one question of
+    /// [`crate::dpi`]: does the server's answer still come behind the reset?
+    pub hold_resets_of: Option<std::net::IpAddr>,
 }
 
 impl Default for EngineOptions {
@@ -48,6 +55,7 @@ impl Default for EngineOptions {
             dns: DnsChoice::Off,
             dns_preferred: None,
             paused: false,
+            hold_resets_of: None,
         }
     }
 }

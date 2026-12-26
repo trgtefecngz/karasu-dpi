@@ -4,23 +4,23 @@ Discord gibi engelli siteleri açmaya yarayan küçük bir Windows uygulaması. 
 
 **[Son sürümü indir](../../releases/latest)** · [English](README.md)
 
-**Güncel sürüm: 26.12.3.** Engel aşma yöntemleri 26.12.2 ile aynı; o sürümde Türk Telekom ve Superonline'dan gelen ilk saha raporlarında denenen engelli adreslerin hepsi açıldı. 26.12.3'ün kurulumu, 26.12.2'den güncellenmesi ve bağlanması engelsiz bir internette denendi, Türkiye'den bu sürüm için rapor bekliyoruz. Sonuçlar sağlayıcıya, ağa ve siteye göre değişebilir. Sürüm numarası yıl, ay ve o ayın sürüm sırasından oluşur.
+**Güncel sürüm: 26.12.4.** Önceki sürümlerde Türk Telekom ve Superonline'dan gelen raporlarda denenen engelli adreslerin hepsi açıldı. Bu sürüm o yöntemleri koruyor, düzeltiyor ve dört yeni yöntem ekliyor. Yeniler taklit engel kutularında ve engelsiz bir internette sıradan sitelerle denendi; gerçek sağlayıcılarda ne yaptıklarını raporlar gösterecek. Sonuçlar sağlayıcıya, ağa ve siteye göre değişebilir. Sürüm numarası yıl, ay ve o ayın sürüm sırasından oluşur.
 
 **En güncel güvenlik için her zaman son sürümü kullan.** Güvenlik ve hata düzeltmeleri yalnızca yeni sürümde çıkar, eski sürümler güncellenmez.
 
-## 26.12.3'te yeni
-- **Gerçek kurulum:** Tek dosya kurar, günceller, onarır ve kaldırır. Ayarların kalır.
-- **Daha iyi DNS seçimi:** Secure DNS **Auto**'dayken üç sağlayıcı karşılaştırılır, sitelerinden daha çoğunu açan seçilir.
-- **İnternet gidip gelince ya da bilgisayar uykudan dönünce** uygulama bekler ve kendisi devam eder.
-- **Apply:** Bağlıyken yaptığın değişiklikler birikir, hepsi tek seferde uygulanır.
-- **İnternet kontrolü:** Test, sorunun engelden mi yoksa internetinden mi geldiğini de söyler.
-- **Güvenlik düzeltmeleri:** Başka programların uygulamanın yönetici iznini kullanmasına yol açabilecek açıklar kapatıldı.
+## 26.12.4'te yeni
+- **Scan:** Bütün yöntemleri sitelerinde dener, her birinin neyi ne kadar hızlı açtığını yan yana gösterir. Engelleyen kutu hakkında bulabildiğini de yazar. Beğendiğini tek tıkla seçersin.
+- **Dört yeni yöntem:** Eskilerden başka hilelere dayanırlar. Auto onlara kendisi geçer, ama yalnız bilinen yöntemler hiçbir siteyi açamayınca.
+- **Eski yöntemler gözden geçirildi:** Hatalar düzeltildi. Her yöntemin yanında raporların ne dediği yazar: **Proven** (kanıtlı), **Reserve** (yedek), **Experimental** (deneme).
+- **Send report:** Raporu hazırlar, okumanı sağlar ve GitHub'da hazır bir form açar. Uygulama kendisi hiçbir şey göndermez.
+- **Internet speed:** İnternetinin hızını ve gecikmesini uygulama olmadan ve uygulamayla ölçer, yalnız sen düğmeye basınca.
+- **Connect'ten sonra** panel bir kez hatırlatır: hâlâ bağlanamayan programı kapatıp yeniden aç.
 
 ## Kullanım
 1. [Son sürümün](../../releases/latest) sayfasından kurulum dosyasını (`karasu-dpi-<sürüm>-setup.exe`) indir. VPN'i ve benzer araçları kapat.
 2. Dosyayı aç, yönetici iznine "Evet" de, **Install**'a bas. Windows "bilinmeyen yayıncı" uyarısı gösterebilir, çünkü dosya imzalı değil. Bitince **Open Karasu DPI**'ye bas; sonraki seferlerde Başlat menüsünden açarsın.
 3. Saatin yanındaki kalkan simgesine tıkla, **Connect**'e bas. Simgeyi göremezsen **^** okuna bak.
-4. **Connected** yazınca Discord'u ya da discord.com'u aç. Açıksa önce tamamen kapatıp yeniden başlat.
+4. **Connected** yazınca siteyi ya da programı aç. Program zaten açıksa önce tamamen kapatıp yeniden başlat.
 
 Yöntem aramak bir iki dakika sürebilir. Listen büyükse bu süre uzayabilir.
 
@@ -44,19 +44,34 @@ Küçük panelde bağlantı durumu ve hızlı seçimler vardır. **Advanced** d�
 - **Targeted:** DPI işlemlerini seçtiğin sitelere odaklar. **General** daha geniş bir trafik kapsamına sahiptir ve bazı uygulamaları etkileyebilir.
 - **Block QUIC:** Uygun hedeflerde QUIC bağlantı denemelerini engelleyerek tarayıcının TCP'ye geçmesini teşvik eder.
 
+## Scan: hangi yöntem sende çalışıyor?
+**Network** sayfasında **DPI method** yazısının yanındaki **Scan**'e, sonra **Start**'a bas. En fazla iki dakika sürer. Bu sırada bağlantı kesilir, bitince ya da **Cancel** deyince eski hâline döner.
+- Her satır bir yöntemdir. **Small** programların, **Browser** tarayıcıların gönderdiği türden bir mesajla kaç sitenin açıldığını gösterir. **Time** açılma süresi, **Resent** Windows'un yeniden göndermek zorunda kaldığı mesajların payıdır; az olması iyidir.
+- Scan hiçbir şeyi kendisi değiştirmez. Bir yöntemi kullanmak istersen satırındaki **Use**'a, sonra **Apply**'a bas.
+- **What blocks here** bölümü, engelin nasıl çalıştığı hakkında bulunanları yazar.
+
 ## Bağlantı testi
 **Test** sayfasında **Run test** en fazla 48 etkin siteyi üç aşamada dener: uygulama olmadan, yalnızca güvenli DNS ile, DNS ve DPI yöntemiyle birlikte. Ölçüm sınırı nedeniyle denenmeyen site sayısı sonuçta belirtilir. Test sırasında bağlantı kısa süre kesilir, bitince ya da iptal edince eski hâline döner. **Copy summary** kısa bir özeti panoya kopyalar; eklediğin sitelerin adı yazmaz.
 
-Test önce uygulama olmadan internetinin kendisine bakar ve **Your Internet** satırında sonucu yazar: **Works** (internetin sağlam), **Problem** (sorun internetinde) ya da **Not clear** (kesin değil; örneğin VPN veya başka bir DPI aracı açıkken). Hız testi yapmaz. Aynı sonuç özette ve tam raporun başında da vardır.
+Test önce uygulama olmadan internetinin kendisine bakar ve **Your Internet** satırında sonucu yazar: **Works** (internetin sağlam), **Problem** (sorun internetinde) ya da **Not clear** (kesin değil; örneğin VPN veya başka bir DPI aracı açıkken). Aynı sonuç özette ve tam raporun başında da vardır.
 
-## Bize ne göndermelisin?
-- İnternet sağlayıcın ve ev interneti mi, mobil mi olduğu
-- Discord açıldı mı, sesli sohbet çalıştı mı
-- Listendeki hangi siteler açıldı, hangileri açılmadı
-- Normal sitelerde bozulma oldu mu
-- **Test** sayfasındaki **Full diagnostics** düğmesinin hazırladığı dosya. İşe yaramasa da gönder, hatta asıl o zaman gönder. Dosyada IP adresin ve bilgisayar adın gizlenir; sağlayıcının adı ve hangi yöntemlerin çalıştığı yazar. Senin eklediğin siteler adıyla değil, "own site 1" diye geçer.
+## İnternetimi ölç
+**Test** sayfasında **Internet speed**'e, sonra **Start**'a bas. İndirme ve yükleme hızını, gecikmeyi, gecikmenin ne kadar değiştiğini ve kayıp denemeleri önce uygulama olmadan, sonra uygulamayla ölçer; böylece uygulamanın internetini yavaşlatıp yavaşlatmadığını görürsün.
+- **En fazla 100 MB** harcar ve orada durur. Mobil internette buna dikkat et. Kendiliğinden hiç çalışmaz.
+- Bir iki dakika sürer. Bağlantı bu sırada kesilir, bitince ya da **Cancel** deyince eski hâline döner.
+- Sonuç, **Copy summary** ile kopyalanan özette ve bundan sonra hazırladığın raporda yer alır.
+- Prag ya da Frankfurt'taki herkese açık bir LibreSpeed sunucusunu kullanır. Bu sunucu, girdiğin her site gibi IP adresini görür; bu uygulamayı kullandığını öğrenmez.
 
-Dosyada ve kopyalanan özette bir **Report code** bulunur (örnek: `K7F3-Q2MD`). Rastgeledir, bilgisayarında bir kez üretilir ve yalnızca aynı bilgisayardan gelen raporların birbirine bağlanmasını sağlar; böylece iki raporun iki ayrı kişi sanılmaz. Donanımından, adresinden veya adından türetilmez, uygulama onu kendiliğinden hiçbir yere göndermez. Yenisini istersen `%ProgramData%\KarasuDPI\report-code.txt` dosyasını sil.
+## Rapor gönder
+Bundan sonra ne yapılacağına Türkiye'den gelen raporlar karar veriyor. Her şey çalışsa da gönder, çalışmıyorsa asıl o zaman gönder.
+1. Önce **Network → Scan** yap ve bitmesini bekle; sonucu rapora girer.
+2. **Test → Send report** sayfasında **Make report**'a bas. En fazla iki dakika sürer.
+3. **Open file** ile dosyayı aç ve oku. IP adresin ve bilgisayar adın gizlenir; sağlayıcının adı, Windows sürümün ve hangi yöntemlerin çalıştığı yazar. Senin eklediğin siteler adıyla değil, "own site 1" diye geçer.
+4. **Open form** GitHub'daki formu tarayıcında, raporu da klasöründe açar. Soruları yanıtla (sağlayıcın, ev mi mobil mi, ne açıldı), dosyayı forma sürükle.
+
+**Form herkese açıktır:** Yazdıklarını ve eklediğin dosyayı herkes okuyabilir, yanında GitHub adın görünür. Uygulama hiçbir şey göndermez, formun adresine de senin hakkında hiçbir şey koymaz.
+
+Dosyada ve kopyalanan özette bir **Report code** bulunur (örnek: `K7F3-Q2MD`). Rastgeledir, bilgisayarında bir kez üretilir ve yalnızca aynı bilgisayardan gelen raporların birbirine bağlanmasını sağlar; böylece iki raporun iki ayrı kişi sanılmaz. Donanımından, adresinden veya adından türetilmez, uygulama onu kendiliğinden hiçbir yere göndermez. Herkese açık formda raporlarını birbirine ve GitHub adına bağlar. Yenisini istersen `%ProgramData%\KarasuDPI\report-code.txt` dosyasını sil.
 
 ## Sorun olursa
 - **Connection failed:** **Run Test** bağlantısına tıkla, sayfadaki açıklamayı oku. Antivirüs engellediyse izin ver, sonra **Retry Connect** de.
@@ -66,3 +81,20 @@ Dosyada ve kopyalanan özette bir **Report code** bulunur (örnek: `K7F3-Q2MD`).
 - **Ayar değiştirince:** Bağlıyken yaptığın değişiklikler bekler. **Apply** hepsini tek yeniden bağlanmayla uygular, **Discard** geri alır.
 - **Kaldırmak için:** Windows ayarlarındaki **Yüklü uygulamalar** listesinden kaldır. Uygulama açıksa kapatmanı ister, sonra kendisi devam eder. Ayarların, sen istemedikçe silinmez.
 - **Yeni sürüme geçmek için:** Yeni kurulum dosyasını indirip aç; ayarların kalır. Uygulama günde bir kez GitHub'da yeni sürüm olup olmadığına bakar ve varsa haber verir; kendisi bir şey indirmez. **Settings** sayfasından kapatabilirsin.
+
+## Gizlilik
+Trafiğin kendi bilgisayarında işlenir. Hesap yoktur, uygulama kullanım verisi göndermez. Kendisinin kurduğu bağlantılar:
+
+| Ne zaman | Kiminle | Ne için |
+| --- | --- | --- |
+| Bağlanırken | ipinfo.io, olmazsa IP.SB | Sağlayıcını tanımak için |
+| **Secure DNS** açıkken | Kullanılan DNS sağlayıcısı | Bilgisayarının aradığı adlar ve sabit bir deneme adı |
+| **Secure DNS** **Auto**'dayken | Cloudflare, Google ve Quad9 | Ağ başına yaklaşık günde bir kez, etkin sitelerinin adları (en çok 16 adres), cevapları karşılaştırmak için |
+| Siteler denenirken | Etkin sitelerin ve birkaç kontrol sitesi | Açılıyorlar mı |
+| Adres aranırken | **My Sites**'a eklediğin site | Hangi başka adresler ona ait |
+| Bağlantı testi ve raporda | Ayrıca herkese açık DNS adresleri ve yönlendiricin | İnternetin kendisi çalışıyor mu |
+| **Scan** | Etkin sitelerin ve example.com gibi bir kontrol sitesi | Hangi yöntem neyi açıyor. Engelin nasıl çalıştığını anlamak için kontrol sitesine hazır listedeki engelli bir sitenin adı gönderilir, senin eklediğin sitelerin adı asla gönderilmez |
+| **Internet speed**, yalnız **Start**'a basınca | GitHub (`raw.githubusercontent.com`) | Bu projenin küçük bir dosyası okunur: ölçüm sunucularından biri kapatıldı mı? GitHub IP adresini görür |
+| **Internet speed**, ardından | Bir LibreSpeed sunucusu: Prag'da CESNET; cevap vermezse Prag'da Turris, sonra Frankfurt'ta Clouvider. Kapatılan sunucu atlanır | En fazla 100 MB rastgele veri gidip gelir. Sunucu IP adresini görür, sonucu ve bu uygulamayı kullandığını öğrenmez |
+| **Send report** içinde **Open form** | GitHub, kendi tarayıcında | Boş bir form açılır; adresinde senin hakkında hiçbir şey yoktur |
+| **Auto-check updates** açıkken | GitHub | Günde yaklaşık bir kez: yeni sürüm var mı |

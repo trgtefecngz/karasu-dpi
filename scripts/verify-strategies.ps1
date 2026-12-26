@@ -171,7 +171,7 @@ try {
     Test-Step '2. control (no sim, no engine)' @('--cli', '--probe', 'example.com') `
         @{ 'example.com' = @('Ok') } 'example.com=Ok'
 
-    $strategies = @('split1', 'split-sni', 'disorder', 'fake-ttl', 'fake-bad-sum', 'fake-ttl-split')
+    $strategies = @('split1', 'split-sni', 'disorder', 'fake-ttl', 'fake-bad-sum', 'fake-ttl-split', 'overlap', 'fake-seq', 'overlap-reversed', 'fake-copy')
     $n = 3
     foreach ($mode in @('targeted', 'general')) {
         foreach ($s in $strategies) {

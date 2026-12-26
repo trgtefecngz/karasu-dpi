@@ -52,34 +52,9 @@ pub fn find_host(payload: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-/// Rewrites `Host:` to `hoSt:` and removes the whitespace after the colon.
-/// The result is shorter than the input only by the removed spaces; headers stay valid.
-pub fn mangle_host(payload: &[u8]) -> Option<Vec<u8>> {
-    let (val_off, _) = find_host(payload)?;
-    // Header name starts at the beginning of the line containing the value.
-    let head = payload.get(..val_off)?;
-    let line_start = head.iter().rposition(|&b| b == b'\n').map(|i| i + 1)?;
-    let name = payload.get(line_start..line_start.checked_add(5)?)?;
-    if !name.eq_ignore_ascii_case(b"host:") {
-        return None;
-    }
-    let mut out = Vec::with_capacity(payload.len());
-    out.extend_from_slice(payload.get(..line_start)?);
-    out.extend_from_slice(b"hoSt:");
-    out.extend_from_slice(payload.get(val_off..)?);
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn http_host_mangled() {
-        let req = b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n";
-        let out = mangle_host(req).unwrap();
-        assert_eq!(out, b"GET / HTTP/1.1\r\nhoSt:a.com\r\n\r\n");
-    }
 
     #[test]
     fn http_find_host_range() {
@@ -91,7 +66,6 @@ mod tests {
     #[test]
     fn http_non_request_is_none() {
         assert!(find_host(b"\x16\x03\x01\x00\x05hello").is_none());
-        assert!(mangle_host(b"GET / HTTP/1.1\r\n\r\n").is_none());
         assert!(find_host(b"GET / HTTP/1.1\r\nHost: a.com").is_none());
     }
 }

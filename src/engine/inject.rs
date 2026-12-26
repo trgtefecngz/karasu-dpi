@@ -193,6 +193,13 @@ fn tcp_checksum(pkt: &[u8], v6: bool, ip_hlen: usize) -> u16 {
     l4_checksum(pkt, v6, ip_hlen, IPPROTO_TCP)
 }
 
+/// Is the TCP checksum of `pkt` right? For the simulator.
+#[cfg(feature = "sim")]
+pub(crate) fn checksum_ok(pkt: &[u8]) -> bool {
+    // Summed with its checksum in place, a good segment gives zero.
+    parse_headers(pkt).is_ok_and(|p| tcp_checksum(&pkt[..p.total], p.v6, p.ip_hlen) == 0)
+}
+
 /// UDP checksum with pseudo-header. A computed value of zero is sent as `0xFFFF`: zero means
 /// "no checksum" in IPv4 and is illegal in IPv6.
 fn udp_checksum(pkt: &[u8], v6: bool, ip_hlen: usize) -> u16 {
@@ -489,6 +496,44 @@ pub fn build_fake(
             bad_checksum,
         },
     )
+}
+
+/// One packet of a hand-made plan: `payload` at `offset` from the start of `orig`'s payload (may be
+/// negative: bytes the receiver has already).
+pub struct Piece<'a> {
+    pub offset: i32,
+    pub payload: &'a [u8],
+    /// Added to the IPv4 id.
+    pub id_add: u16,
+    /// Keep PSH and FIN of `orig`: only for the piece that ends its payload.
+    pub ends: bool,
+}
+
+/// Build one [`Piece`] with the headers of `orig` and valid lengths and checksums.
+pub fn build_piece(orig: &[u8], piece: &Piece<'_>) -> Result<Vec<u8>, InjectError> {
+    let pp = parse(orig)?;
+    if piece.payload.is_empty() {
+        return Err(InjectError::NoPayload);
+    }
+    let tw = Tweaks {
+        seq: orig_seq(orig, &pp).wrapping_add_signed(piece.offset),
+        ip_id_add: piece.id_add,
+        flags_clear: if piece.ends { 0 } else { TCP_FIN | TCP_PSH },
+        ttl: None,
+        bad_checksum: false,
+    };
+    assemble(orig, &pp, piece.payload, tw)
+}
+
+/// Payload bytes a packet with the headers of `orig` may carry on this path without being too
+/// large for it. `orig` itself fits, unless it is a large packet the network card would cut.
+pub fn room(orig: &[u8]) -> Result<usize, InjectError> {
+    /// Every IPv6 path carries this, and every IPv4 path in practice.
+    const SAFE: usize = 1280;
+    const LARGEST: usize = 1500;
+    let pp = parse(orig)?;
+    let size = if pp.total <= LARGEST { pp.total.max(SAFE) } else { SAFE };
+    Ok(size.saturating_sub(pp.payload_off()))
 }
 
 /// Rebuild `orig` with a different payload: same headers, seq and flags, fresh lengths and

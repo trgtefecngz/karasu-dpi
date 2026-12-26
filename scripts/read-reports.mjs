@@ -12,7 +12,8 @@ import path from 'node:path';
 
 const [dir, dry] = process.argv.slice(2);
 if (!dir) throw new Error('usage: node scripts/read-reports.mjs <folder with reports> [--dry]');
-const METHODS = ['split-sni', 'disorder', 'fake-ttl-split', 'fake-ttl', 'fake-bad-sum', 'split1'];
+const METHODS = ['split-sni', 'disorder', 'fake-ttl-split', 'fake-ttl', 'fake-bad-sum', 'split1',
+  'overlap', 'fake-seq', 'overlap-reversed', 'fake-copy'];
 const UNREACHABLE = ['DnsFail', 'NoConnect'];
 const named = path.join(dir, 'devices.json');
 const devices = new Map(Object.entries(fs.existsSync(named) ? JSON.parse(fs.readFileSync(named, 'utf8')) : {}));
@@ -25,8 +26,30 @@ function read(text) {
   if (!isp || isp === 'none') return 'no provider';
   const created = /^Created: (\d{8}-\d{6})/m.exec(text)?.[1];
   if (!created) return 'no date';
-  const matrix = /== \d+\. Strategy matrix ==\r?\n([\s\S]*?)(?=\r?\n== \d+\. )/.exec(text)?.[1];
+  const section = (title) => new RegExp(`== \\d+\\. ${title} ==\\r?\\n([\\s\\S]*?)(?=\\r?\\n== \\d+\\. )`).exec(text)?.[1];
+  const matrix = section('Strategy matrix');
   if (!matrix) return 'no matrix';
+  const rows = table(matrix);
+  const second = table(section('Strategy matrix, second round') ?? '');
+  // What does not open in both rounds is not opened.
+  for (const [label, row] of rows) {
+    const again = second.get(label);
+    if (!again?.complete) continue;
+    row.usable &&= again.usable;
+    for (const [host, answers] of row.hosts) {
+      const now = again.hosts.get(host);
+      if (now && answers.every((a) => a === 'Ok') && now.some((a) => a !== 'Ok')) row.hosts.set(host, now);
+    }
+  }
+  const base = rows.get('baseline (paused)');
+  if (!base?.complete || !base.usable) return 'no usable baseline';
+  // Only the header counts: the log further down could hold anything.
+  const code = /^Report code: ([0-9A-Z]{4}-[0-9A-Z]{4})\s*$/m.exec(text.split(/^== /m)[0])?.[1];
+  return { isp, created, rows, base, code, scan: section('Last Scan of the methods') };
+}
+
+// The rows of a matrix: per method what each host answered.
+function table(matrix) {
   const rows = new Map();
   let row;
   for (const line of matrix.split(/\r?\n/)) {
@@ -39,11 +62,13 @@ function read(text) {
     const host = /^ {4}(?!control )(\S.*?) +([A-Z]\w+) +\d+ ms +large-hello (\w+) +\d+ ms$/.exec(line);
     if (host && row) row.hosts.set(host[1], [host[2], host[3]]);
   }
-  const base = rows.get('baseline (paused)');
-  if (!base?.complete || !base.usable) return 'no usable baseline';
-  // Only the header counts: the log further down could hold anything.
-  const code = /^Report code: ([0-9A-Z]{4}-[0-9A-Z]{4})\s*$/m.exec(text.split(/^== /m)[0])?.[1];
-  return { isp, created, rows, base, code };
+  return rows;
+}
+
+// The user's last Scan, for whoever reads: what the box is like, and what each method did there.
+function scanLines(text) {
+  const keep = /^(Made|Ended|Result|Box|Sites): |^(without|[a-z][a-z0-9-]*) +(rounds=\d|not measured)/;
+  return (text ?? '').split(/\r?\n/).filter((l) => keep.test(l));
 }
 
 const reports = [];
@@ -66,6 +91,7 @@ for (const r of reports) {
   const blocked = [...r.base.hosts].filter(([, a]) => !ok(a) && !UNREACHABLE.includes(a[0])).map(([h]) => h);
   const open = [...r.base.hosts].filter(([, a]) => ok(a)).map(([h]) => h);
   console.log(`${r.name}: ${r.isp}, ${blocked.length} blocked hosts`);
+  for (const l of scanLines(r.scan)) console.log(`    ${l}`);
   const here = new Map();
   for (const method of METHODS) {
     const row = r.rows.get(method);

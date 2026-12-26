@@ -1,15 +1,15 @@
 //! Pure packet logic of the engine: the Targeted/General decision, the per-strategy packet plan
 //! and the per-flow bookkeeping. Nothing here touches WinDivert, so it is fully unit-testable.
 
-use super::inject::{self, InjectError};
+use super::inject::{self, InjectError, Piece};
 use super::strategy::StrategyId;
-use super::targets::TargetIps;
+use super::targets::{TargetIps, DEFAULT_TTL};
 use super::udp::HopTable;
 use super::EngineOptions;
 use crate::config::Mode;
-use crate::proto::http::{find_host, mangle_host};
+use crate::proto::http::find_host;
 use crate::proto::tls::{
-    fake_client_hello, find_sni_partial, is_client_hello, is_hello_prefix, split_points, SniInfo,
+    copy_with_other_name, fake_client_hello, find_sni_partial, is_client_hello, is_hello_prefix, name_cut, split_points, SniInfo,
     SniLookup, SplitAt,
 };
 use crate::targets::SuffixSet;
@@ -17,6 +17,7 @@ use lru::LruCache;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// TTL of fake packets for `FakeTtl` / `FakeTtlSplit` while the hop count of the destination is
@@ -25,6 +26,9 @@ pub const DEFAULT_FAKE_TTL: u8 = 3;
 
 /// Number of flows remembered as "already handled".
 const FLOW_CACHE: usize = 4096;
+
+/// Decoy copies kept, of up to [`MAX_PENDING_BYTES`] each.
+const COPY_CACHE: usize = 128;
 
 /// Remote addresses whose hop count is remembered.
 const HOP_CACHE: usize = 4096;
@@ -135,8 +139,6 @@ fn host_name(value: &[u8]) -> Option<&str> {
 /// Why no rewrite plan could be produced for a packet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlanError {
-    /// The strategy is not handled on port 443 (yet).
-    Unsupported,
     /// The payload is not a complete ClientHello with an SNI.
     NotClientHello,
     /// No valid cut offset exists inside the payload.
@@ -155,7 +157,6 @@ impl From<InjectError> for PlanError {
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unsupported => f.write_str("strategy not supported on this packet"),
             Self::NotClientHello => f.write_str("not a complete ClientHello"),
             Self::NoSplitPoint => f.write_str("no split point"),
             Self::NotHttpRequest => f.write_str("not an HTTP request with a Host header"),
@@ -178,6 +179,71 @@ fn split_cuts(payload: &[u8], sni: Option<&SniInfo>, at: SplitAt) -> Result<Vec<
         return Err(PlanError::NoSplitPoint);
     }
     Ok(cuts)
+}
+
+/// How far below the start of the hello the decoy of `FakeSeq` stands. It must lie before the first
+/// byte of the connection, where nothing of the client can be missing.
+const BELOW_WINDOW: i32 = 10_000;
+
+/// `decoy` and the bytes up to `cut` in one packet, the decoy where the receiver has everything
+/// already (`orig` must begin the connection); then the rest. When both do not fit the path, the first piece ends earlier.
+fn overlap(orig: &[u8], decoy: &[u8], cut: usize) -> Result<Vec<Vec<u8>>, PlanError> {
+    let payload = inject::view(orig)?.payload;
+    let first = cut.min(inject::room(orig)?.saturating_sub(decoy.len()));
+    if first == 0 || cut >= payload.len() || decoy.is_empty() {
+        return Err(PlanError::NoSplitPoint);
+    }
+    let mut start = decoy.to_vec();
+    start.extend_from_slice(&payload[..first]);
+    let mut pieces = vec![(-(decoy.len() as i32), &start[..])];
+    if first < cut {
+        pieces.push((first as i32, &payload[first..cut]));
+    }
+    pieces.push((cut as i32, &payload[cut..]));
+    let last = pieces.len() - 1;
+    let built = pieces.iter().enumerate().map(|(i, &(offset, payload))| {
+        inject::build_piece(orig, &Piece { offset, payload, id_add: i as u16, ends: i == last })
+    });
+    Ok(built.collect::<Result<_, _>>()?)
+}
+
+/// The part from `cut` on first, with one wrong byte in front of it; then the part before `cut`,
+/// which brings the right byte. The wrong byte must not be the next one the server waits for, or it
+/// would be read at once, so the cut is after byte 2 at the earliest.
+fn overlap_reversed(orig: &[u8], cut: usize) -> Result<Vec<Vec<u8>>, PlanError> {
+    let payload = inject::view(orig)?.payload;
+    let cut = cut.max(2);
+    if cut >= payload.len() {
+        return Err(PlanError::NoSplitPoint);
+    }
+    let mut later = payload[cut - 1..].to_vec();
+    later[0] = if later[0].eq_ignore_ascii_case(&b'x') { b'q' } else { b'x' };
+    Ok(vec![
+        inject::build_piece(
+            orig,
+            &Piece { offset: cut as i32 - 1, payload: &later, id_add: 1, ends: true },
+        )?,
+        inject::build_piece(orig, &Piece { offset: 0, payload: &payload[..cut], id_add: 0, ends: false })?,
+    ])
+}
+
+/// The decoy `below` the start of `orig`, then the pieces.
+fn fake_seq(orig: &[u8], decoy: &[u8], below: i32, cut: usize) -> Result<Vec<Vec<u8>>, PlanError> {
+    let pieces = inject::build_segments(orig, &[cut], false)?;
+    let decoy = Piece { offset: -below, payload: decoy, id_add: 0, ends: false };
+    let mut out = vec![inject::build_piece(orig, &decoy)?];
+    out.extend(pieces);
+    Ok(out)
+}
+
+/// The decoy with a short life, unless there is none or the server is too near; then the pieces.
+fn fake_then_split(orig: &[u8], decoy: &[u8], ttl: Option<u8>, cut: usize) -> Result<Vec<Vec<u8>>, PlanError> {
+    let mut out = Vec::new();
+    if let Some(ttl) = ttl.filter(|_| !decoy.is_empty()) {
+        out.push(inject::build_fake(orig, decoy, Some(ttl), false)?);
+    }
+    out.extend(inject::build_segments(orig, &[cut], false)?);
+    Ok(out)
 }
 
 /// The exact packets (full IP packets, in send order) to put on the wire for the outbound
@@ -226,21 +292,24 @@ pub fn plan_actions(
         },
         StrategyId::FakeTtlSplit => {
             let cuts = split_cuts(payload, sni, SplitAt::MidSni)?;
-            let mut out = Vec::new();
-            if let Some(ttl) = fake_ttl {
-                out.push(inject::build_fake(orig, fake_hello, Some(ttl), false)?);
-            }
-            out.extend(inject::build_segments(orig, &cuts, false)?);
-            Ok(out)
+            fake_then_split(orig, fake_hello, fake_ttl, cuts[0])
         }
-        StrategyId::HttpHost => Err(PlanError::Unsupported),
+        StrategyId::Overlap => overlap(orig, fake_hello, split_cuts(payload, sni, SplitAt::MidSni)?[0]),
+        StrategyId::FakeSeq => {
+            fake_seq(orig, fake_hello, BELOW_WINDOW, split_cuts(payload, sni, SplitAt::MidSni)?[0])
+        },
+        StrategyId::OverlapReversed => {
+            overlap_reversed(orig, split_cuts(payload, sni, SplitAt::MidSni)?[0])
+        }
+        StrategyId::FakeCopy => {
+            let decoy = sni.and_then(|s| copy_with_other_name(payload, s)).unwrap_or_default();
+            fake_then_split(orig, &decoy, fake_ttl, split_cuts(payload, sni, SplitAt::MidSni)?[0])
+        }
     }
 }
 
-/// Packets for the first outbound HTTP request `orig` (port 80). `HttpHost` mangles the Host
-/// header (`hoSt:`, space after the colon moved behind the value so the request keeps its
-/// length and the TCP stream stays gap-free). The other strategies cut the request in the middle
-/// of the Host value (`Split1` at byte 1) or precede it with a decoy request `fake_http`.
+/// Packets for the first outbound HTTP request `orig` (port 80): cut in the middle
+/// of the domain in the Host value (`Split1` at byte 1), or preceded by a decoy request `fake_http`.
 pub fn plan_http(
     strategy: StrategyId,
     fake_http: &[u8],
@@ -250,7 +319,8 @@ pub fn plan_http(
     let view = inject::view(orig)?;
     let payload = view.payload;
     let (off, len) = find_host(payload).ok_or(PlanError::NotHttpRequest)?;
-    let mid = off.saturating_add(len / 2);
+    let host = payload.get(off..off.saturating_add(len)).and_then(host_name);
+    let mid = off.saturating_add(host.map_or(len / 2, name_cut));
     let max = payload.len().saturating_sub(1);
     if max == 0 {
         return Err(PlanError::NoSplitPoint);
@@ -260,17 +330,6 @@ pub fn plan_http(
         Ok(inject::build_segments(orig, &[cut], reverse)?)
     };
     match strategy {
-        StrategyId::HttpHost => {
-            let mangled = mangle_host(payload).ok_or(PlanError::NotHttpRequest)?;
-            let pad = payload.len().saturating_sub(mangled.len());
-            let (o, l) = find_host(&mangled).ok_or(PlanError::NotHttpRequest)?;
-            let end = o.saturating_add(l).min(mangled.len());
-            let mut out = Vec::with_capacity(payload.len());
-            out.extend_from_slice(mangled.get(..end).ok_or(PlanError::NotHttpRequest)?);
-            out.extend(std::iter::repeat_n(b' ', pad));
-            out.extend_from_slice(mangled.get(end..).ok_or(PlanError::NotHttpRequest)?);
-            Ok(vec![inject::build_rewritten(orig, &out)?])
-        }
         StrategyId::Split1 => split(1, false),
         StrategyId::SplitSni => split(mid, false),
         StrategyId::Disorder => split(mid, true),
@@ -285,14 +344,13 @@ pub fn plan_http(
             ]),
             None => Ok(vec![orig.to_vec()]),
         },
-        StrategyId::FakeTtlSplit => {
-            let mut out = Vec::new();
-            if let Some(ttl) = fake_ttl {
-                out.push(inject::build_fake(orig, fake_http, Some(ttl), false)?);
-            }
-            out.extend(split(mid, false)?);
-            Ok(out)
+        // A copy of the request would carry its address line, Referer and cookies along.
+        StrategyId::FakeTtlSplit | StrategyId::FakeCopy => {
+            fake_then_split(orig, fake_http, fake_ttl, mid)
         }
+        StrategyId::Overlap => overlap(orig, fake_http, mid),
+        StrategyId::FakeSeq => fake_seq(orig, fake_http, BELOW_WINDOW, mid),
+        StrategyId::OverlapReversed => overlap_reversed(orig, mid),
     }
 }
 
@@ -301,7 +359,7 @@ pub fn plan_http(
 pub struct Prepared {
     pub strategy: StrategyId,
     pub mode: Mode,
-    pub targets: SuffixSet,
+    pub targets: Arc<SuffixSet>,
     pub fake_hello: Vec<u8>,
     /// Decoy HTTP request for port 80.
     pub fake_http: Vec<u8>,
@@ -309,6 +367,8 @@ pub struct Prepared {
     pub fake_ttl: u8,
     /// Pass-through: outbound packets are never rewritten.
     pub paused: bool,
+    /// See [`EngineOptions::hold_resets_of`].
+    pub hold_resets_of: Option<IpAddr>,
 }
 
 impl Prepared {
@@ -316,12 +376,20 @@ impl Prepared {
         Prepared {
             strategy: opts.strategy,
             mode: opts.mode,
-            targets: SuffixSet::new(&opts.targets),
+            targets: Arc::new(SuffixSet::new(&opts.targets)),
             fake_hello: fake_client_hello(&opts.fake_host),
             fake_http: fake_http_request(&opts.fake_host),
             fake_ttl: DEFAULT_FAKE_TTL,
             paused: opts.paused,
+            hold_resets_of: opts.hold_resets_of,
         }
+    }
+
+    /// Is this inbound packet a reset that must not reach Windows?
+    pub fn holds_back(&self, pkt: &[u8]) -> bool {
+        self.hold_resets_of.is_some_and(|server| {
+            inject::view(pkt).is_ok_and(|v| v.is_rst() && v.src == server && v.sport == 443)
+        })
     }
 
     /// Does this treat packets as `other` does? The decoys come from a constant. While paused the
@@ -386,6 +454,35 @@ struct Pending {
     /// SNI was not visible: a later segment without the SNI is cut at byte 1, and the one that
     /// holds the SNI is cut inside the name.
     acted: bool,
+    /// The method is done with this hello; the name is only read, to know whose address it is.
+    watch: bool,
+}
+
+/// Where the site name of a treated hello stands, as sequence numbers.
+#[derive(Clone, Copy)]
+struct NameAt {
+    hello: u32,
+    from: u32,
+    to: u32,
+    cut: u32,
+}
+
+impl NameAt {
+    /// Place of `seq` in the segment.
+    fn place(seq: u32, v: &inject::TcpView<'_>) -> i64 {
+        i64::from(seq.wrapping_sub(v.seq) as i32)
+    }
+
+    /// The segment holds a part of the name.
+    fn touches(&self, v: &inject::TcpView<'_>) -> bool {
+        Self::place(self.to, v) > 0 && Self::place(self.from, v) < v.payload.len() as i64
+    }
+
+    /// Where the segment must be cut to divide the domain; `None` when the place is not inside.
+    fn cut_in(&self, v: &inject::TcpView<'_>) -> Option<usize> {
+        let cut = usize::try_from(Self::place(self.cut, v)).ok()?;
+        (cut > 0 && cut < v.payload.len()).then_some(cut)
+    }
 }
 
 /// Length of a TLS ChangeCipherSpec record at the start of `payload`, else 0. A client that answers
@@ -401,7 +498,28 @@ fn ccs_prefix_len(payload: &[u8]) -> usize {
 fn cuts_at_sni(s: StrategyId) -> bool {
     matches!(
         s,
-        StrategyId::SplitSni | StrategyId::Disorder | StrategyId::FakeTtlSplit
+        StrategyId::SplitSni
+            | StrategyId::Disorder
+            | StrategyId::FakeTtlSplit
+            | StrategyId::Overlap
+            | StrategyId::FakeSeq
+            | StrategyId::OverlapReversed
+            | StrategyId::FakeCopy
+    )
+}
+
+/// Strategies that have nothing to do before the segment with the name.
+fn waits_for_name(s: StrategyId) -> bool {
+    matches!(s, StrategyId::OverlapReversed | StrategyId::FakeCopy)
+}
+
+/// Strategies that may go by addresses learned from names. They must reach the start of the hello,
+/// and what they send there does no harm to a site that is not on the list: the client's own bytes
+/// in pieces, or with `Overlap` bytes in front that every TCP drops as old.
+fn goes_by_names(s: StrategyId) -> bool {
+    matches!(
+        s,
+        StrategyId::Split1 | StrategyId::SplitSni | StrategyId::Disorder | StrategyId::Overlap
     )
 }
 
@@ -416,11 +534,12 @@ fn fit_fake(fake: &[u8], len: usize) -> Vec<u8> {
 }
 
 /// Plan for a later (in-order) hello segment `orig`. `cut` is the payload offset for the split
-/// strategies (ignored by the pure fake ones). Any `Err` means: re-inject `orig` untouched.
+/// strategies (ignored by the pure fake ones). `copy`: the decoy of `FakeCopy` for this segment. Any `Err` means: re-inject `orig` untouched.
 pub fn plan_segment(
     strategy: StrategyId,
     fake_hello: &[u8],
     fake_ttl: Option<u8>,
+    copy: &[u8],
     orig: &[u8],
     cut: usize,
 ) -> Result<Vec<Vec<u8>>, PlanError> {
@@ -448,19 +567,26 @@ pub fn plan_segment(
             None => Ok(vec![orig.to_vec()]),
         },
         StrategyId::FakeTtlSplit => {
-            let mut out = Vec::new();
-            if let Some(ttl) = fake_ttl {
-                out.push(inject::build_fake(orig, fake, Some(ttl), false)?);
-            }
-            out.extend(split(false)?);
-            Ok(out)
+            split(false)?; // a segment that cannot be cut gets no decoy either
+            fake_then_split(orig, fake, fake_ttl, cut)
         }
-        StrategyId::HttpHost => Err(PlanError::Unsupported),
+        StrategyId::FakeCopy => {
+            split(false)?;
+            fake_then_split(orig, copy, fake_ttl, cut)
+        }
+        // No decoy here: in front of a later segment it would stand on bytes of the client. If those
+        // got lost on the way, the server would take the decoy for them.
+        StrategyId::Overlap => split(false),
+        StrategyId::FakeSeq => {
+            split(false)?;
+            fake_seq(orig, fake_hello, BELOW_WINDOW + MAX_PENDING_BYTES as i32, cut)
+        }
+        StrategyId::OverlapReversed => overlap_reversed(orig, cut),
     }
 }
 
 /// Cut offset inside a later segment that starts `prev_len` bytes into the hello and holds
-/// `seg_len` bytes. SNI cuts go to the middle of the host name; when that lies in an earlier
+/// `seg_len` bytes. SNI cuts go inside the host name; when that lies in an earlier
 /// segment (the SNI straddles the boundary) the cut is byte 1 of this segment.
 fn segment_cut(
     strategy: StrategyId,
@@ -472,7 +598,7 @@ fn segment_cut(
     match (strategy, sni) {
         (s, Some(sni)) if cuts_at_sni(s) => sni
             .offset
-            .saturating_add(sni.len / 2)
+            .saturating_add(name_cut(&sni.host))
             .saturating_sub(prev_len)
             .clamp(1, max),
         _ => 1,
@@ -498,8 +624,21 @@ pub struct Processor {
     pending: HashMap<FlowKey, Pending>,
     /// Later hello segments already handled (flow, seq) with the cut used, for retransmits.
     handled: LruCache<(FlowKey, u32), usize>,
-    /// Hop count per remote address, learned from SYN-ACK TTLs.
-    hops: LruCache<IpAddr, u8>,
+    /// Where the name stands in the hellos treated so far, for repeats with other borders.
+    names: LruCache<FlowKey, NameAt>,
+    /// The method each treated connection got. It keeps it, whatever is chosen meanwhile.
+    methods: LruCache<FlowKey, StrategyId>,
+    /// Sequence number of the first byte of each connection whose SYN was seen.
+    starts: LruCache<FlowKey, u32>,
+    /// Where `OverlapReversed` put wrong bytes, and the right ones.
+    wrong: LruCache<FlowKey, Vec<(u32, u8)>>,
+    /// How far each connection under `OverlapReversed` has sent.
+    sent_to: LruCache<FlowKey, u32>,
+    /// The decoys of `FakeCopy`, from the start of the hello on, for repeats and later segments.
+    copies: LruCache<FlowKey, Vec<u8>>,
+    /// Hop count per remote address and port, learned from SYN-ACK TTLs. Per port, because a proxy
+    /// close by may answer for the address on one of them.
+    hops: LruCache<(IpAddr, u16), u8>,
     /// Also receives every learned hop count (shared with the UDP handle).
     hop_sink: Option<HopTable>,
     /// Flows (outbound orientation) we modified, with when.
@@ -508,7 +647,16 @@ pub struct Processor {
     retx_counted: LruCache<FlowKey, ()>,
     /// Retransmits counted since the last [`Processor::take_hello_retransmits`].
     retransmits: u64,
+    /// Connections treated for the first time since the last [`Processor::take_connections`].
+    connections: u64,
+    /// Hellos for a listed site that began unchanged, because the address was not known, since the
+    /// last [`Processor::take_late_starts`].
+    late_starts: u64,
     target_ips: TargetIps,
+    /// Whose address it is according to the hellos themselves and our own lookups. Used only by
+    /// the methods in [`goes_by_names`], never for QUIC or UDP: with no
+    /// DNS answers to look at, little would tell that an address is shared.
+    named: TargetIps,
 }
 
 impl Default for Processor {
@@ -529,12 +677,21 @@ impl Processor {
             flows: LruCache::new(cap),
             pending: HashMap::new(),
             handled: LruCache::new(cap),
+            names: LruCache::new(cap),
+            methods: LruCache::new(cap),
+            starts: LruCache::new(cap),
+            wrong: LruCache::new(cap),
+            sent_to: LruCache::new(cap),
+            copies: LruCache::new(NonZeroUsize::new(COPY_CACHE).unwrap_or(NonZeroUsize::MIN)),
             hops: LruCache::new(NonZeroUsize::new(HOP_CACHE).unwrap_or(NonZeroUsize::MIN)),
             hop_sink: None,
             modified: LruCache::new(cap),
             retx_counted: LruCache::new(cap),
             retransmits: 0,
+            connections: 0,
+            late_starts: 0,
             target_ips,
+            named: TargetIps::new(),
         }
     }
 
@@ -542,6 +699,100 @@ impl Processor {
     pub fn with_hop_sink(mut self, sink: HopTable) -> Processor {
         self.hop_sink = Some(sink);
         self
+    }
+
+    /// Share the addresses learned from names with `named`.
+    pub fn with_named(mut self, named: TargetIps) -> Processor {
+        self.named = named;
+        self
+    }
+
+    /// Connections treated for the first time since the last call. Of these [`Self::take_hello_retransmits`]
+    /// counts the ones whose hello came again.
+    pub fn take_connections(&mut self) -> u64 {
+        std::mem::take(&mut self.connections)
+    }
+
+    /// Hellos for listed sites that began unchanged, since the last call.
+    pub fn take_late_starts(&mut self) -> u64 {
+        std::mem::take(&mut self.late_starts)
+    }
+
+    /// Does `dst` belong to a listed site, as far as the method may rely on it?
+    fn address_known(&self, now: Instant, p: &Prepared, dst: IpAddr) -> bool {
+        self.target_ips.contains_at(now, dst)
+            || (goes_by_names(p.strategy)
+                && self.named.contains_at(now, dst)
+                && !self.target_ips.is_shared_at(now, dst))
+    }
+
+    /// A hello to `dst` names `host`.
+    fn note_host(&self, now: Instant, p: &Prepared, dst: IpAddr, host: &str) {
+        if p.mode != Mode::Targeted {
+            return;
+        }
+        if decide_set(p.mode, &p.targets, host) == Decision::Modify {
+            self.named.insert_at(now, dst, DEFAULT_TTL);
+        } else {
+            self.named.observe_other_at(now, dst, DEFAULT_TTL);
+        }
+    }
+
+    /// Remember where the name of a treated hello stands (`hello`: sequence number of its start,
+    /// `bytes`: what is known of it).
+    fn note_name(&mut self, p: &Prepared, key: FlowKey, hello: u32, sni: &SniInfo, bytes: &[u8]) {
+        // A late repeat of the first hello does not take the place of the second one.
+        if self.names.peek(&key).is_some_and(|n| (hello.wrapping_sub(n.hello) as i32) < 0) {
+            return;
+        }
+        if p.strategy == StrategyId::FakeCopy {
+            match copy_with_other_name(bytes, sni) {
+                Some(copy) => drop(self.copies.put(key, copy)),
+                None => drop(self.copies.pop(&key)),
+            }
+        }
+        let at = |offset: usize| hello.wrapping_add(offset as u32);
+        self.names.put(
+            key,
+            NameAt {
+                hello,
+                from: at(sni.offset),
+                to: at(sni.offset + sni.len),
+                cut: at(sni.offset + name_cut(&sni.host)),
+            },
+        );
+    }
+
+    /// A repeat of a treated hello that begins elsewhere than any segment did before, and holds a
+    /// part of the name. `None`: it is not one.
+    fn repeat_with_other_borders(
+        &mut self,
+        p: &Prepared,
+        key: FlowKey,
+        v: &inject::TcpView<'_>,
+        pkt: &[u8],
+    ) -> Option<Outcome> {
+        let name = *self.names.get(&key)?;
+        if v.seq == name.hello || !name.touches(v) {
+            return None;
+        }
+        let out = if !cuts_at_sni(p.strategy) {
+            // After byte 1 the name is whole in what follows, as it was the first time.
+            if p.strategy == StrategyId::Split1 {
+                Outcome::Pass
+            } else {
+                self.apply_segment(p, key, v.seq, pkt, 1)
+            }
+        } else if let Some(cut) = name.cut_in(v) {
+            self.apply_segment(p, key, v.seq, pkt, cut)
+        } else {
+            // Its borders divide the name already.
+            Outcome::Pass
+        };
+        if matches!(out, Outcome::Modified(_)) {
+            self.note_retransmit(key);
+        }
+        Some(out)
     }
 
     /// Hello retransmits counted since the last call (each modified flow counts at most once).
@@ -580,7 +831,7 @@ impl Processor {
         self.process_at(Instant::now(), p, outbound, pkt)
     }
 
-    fn add_pending(&mut self, now: Instant, key: FlowKey, seq: u32, payload: &[u8], acted: bool) {
+    fn add_pending(&mut self, now: Instant, key: FlowKey, seq: u32, payload: &[u8], acted: bool, watch: bool) {
         if payload.len() > MAX_PENDING_BYTES {
             return;
         }
@@ -609,14 +860,16 @@ impl Processor {
                 buf: payload.to_vec(),
                 created: now,
                 acted,
+                watch,
             },
         );
     }
 
     /// Whether a later hello segment gets the strategy at all in this mode.
-    fn segment_wanted(p: &Prepared, host: Option<&str>) -> bool {
+    /// `acted`: an earlier one already got it.
+    fn segment_wanted(p: &Prepared, host: Option<&str>, acted: bool) -> bool {
         match p.mode {
-            Mode::General => cuts_at_sni(p.strategy),
+            Mode::General => cuts_at_sni(p.strategy) || !acted,
             Mode::Targeted => {
                 host.is_some_and(|h| decide_set(Mode::Targeted, &p.targets, h) == Decision::Modify)
             }
@@ -648,7 +901,7 @@ impl Processor {
         }
         e.buf.extend_from_slice(payload);
         e.next_seq = seq.wrapping_add(payload.len() as u32);
-        let acted = e.acted;
+        let (acted, watch, hello) = (e.acted, e.watch, e.seg1_seq);
         let sni = match find_sni_partial(&e.buf) {
             SniLookup::Found(s) => s,
             SniLookup::NotInSegment => {
@@ -665,9 +918,15 @@ impl Processor {
                 return Some(Outcome::Pass);
             }
         };
-        self.pending.remove(&key);
-        if !Self::segment_wanted(p, Some(&sni.host)) {
+        let bytes = self.pending.remove(&key).map_or_else(Vec::new, |e| e.buf);
+        self.note_host(now, p, key.dst, &sni.host);
+        if watch || !Self::segment_wanted(p, Some(&sni.host), acted) {
             return Some(Outcome::Pass);
+        }
+        self.note_name(p, key, hello, &sni, &bytes);
+        // Not when only a few first bytes came alone.
+        if !acted && prev_len >= 9 && !waits_for_name(p.strategy) {
+            self.late_starts = self.late_starts.saturating_add(1);
         }
         let cut = segment_cut(p.strategy, Some(&sni), prev_len, payload.len());
         Some(self.apply_segment(p, key, seq, pkt, cut))
@@ -696,14 +955,15 @@ impl Processor {
                 if decide_set(p.mode, &p.targets, &sni.host) == Decision::Pass {
                     return Some(Outcome::Pass);
                 }
+                self.note_name(p, key, v.seq.wrapping_add(ccs as u32), &sni, hello);
                 ccs + segment_cut(p.strategy, Some(&sni), 0, hello.len())
             }
             // The name is in a later segment: same rules as for a first hello.
             SniLookup::NotInSegment => {
-                let act = p.mode == Mode::General || self.target_ips.contains_at(now, key.dst);
-                if !act || cuts_at_sni(p.strategy) {
-                    self.add_pending(now, key, v.seq.wrapping_add(ccs as u32), hello, act);
-                }
+                let act = !waits_for_name(p.strategy)
+                    && (p.mode == Mode::General || self.address_known(now, p, key.dst));
+                let watch = act && !cuts_at_sni(p.strategy);
+                self.add_pending(now, key, v.seq.wrapping_add(ccs as u32), hello, act, watch);
                 if !act {
                     return Some(Outcome::Pass);
                 }
@@ -711,6 +971,31 @@ impl Processor {
             }
         };
         Some(self.apply_segment(p, key, v.seq, pkt, cut))
+    }
+
+    /// The decoy of `FakeCopy` for the segment `pkt`: the same place in the copied hello. What stands
+    /// before the hello in the segment (a ChangeCipherSpec record) stays. Empty: no decoy.
+    fn copy_for(&mut self, p: &Prepared, key: FlowKey, pkt: &[u8]) -> Vec<u8> {
+        if p.strategy != StrategyId::FakeCopy {
+            return Vec::new();
+        }
+        let (Some(name), Some(copy), Ok(v)) =
+            (self.names.peek(&key), self.copies.get(&key), inject::view(pkt))
+        else {
+            return Vec::new();
+        };
+        let start = i64::from(v.seq.wrapping_sub(name.hello) as i32);
+        if start < -6 {
+            // A late repeat of an earlier hello: nothing of this copy belongs there.
+            return Vec::new();
+        }
+        let mut out = v.payload.to_vec();
+        for (i, b) in out.iter_mut().enumerate() {
+            if let Some(c) = usize::try_from(start + i as i64).ok().and_then(|at| copy.get(at)) {
+                *b = *c;
+            }
+        }
+        out
     }
 
     fn apply_segment(
@@ -721,8 +1006,9 @@ impl Processor {
         pkt: &[u8],
         cut: usize,
     ) -> Outcome {
-        let ttl = self.ttl_for(p, key.dst);
-        match plan_segment(p.strategy, &p.fake_hello, ttl, pkt, cut) {
+        let ttl = self.ttl_for(p, key.dst, key.dport);
+        let copy = self.copy_for(p, key, pkt);
+        match plan_segment(p.strategy, &p.fake_hello, ttl, &copy, pkt, cut) {
             Ok(list) => {
                 self.handled.put((key, seq), cut);
                 outcome_of(list, pkt)
@@ -735,8 +1021,8 @@ impl Processor {
 
     /// TTL for a decoy to `dst` (see [`decoy_ttl`]): from the learned hop count, else the
     /// default; `None` when the host is too near for any decoy.
-    fn ttl_for(&mut self, p: &Prepared, dst: IpAddr) -> Option<u8> {
-        decoy_ttl_learned(self.hops.get(&dst).copied(), p.fake_ttl)
+    fn ttl_for(&mut self, p: &Prepared, dst: IpAddr, port: u16) -> Option<u8> {
+        decoy_ttl_learned(self.hops.get(&(dst, port)).copied(), p.fake_ttl)
     }
 
     /// Inbound packets: learn hops from SYN-ACKs (when `learn_hops`), count RSTs that follow a
@@ -764,12 +1050,88 @@ impl Processor {
             }
         } else if learn_hops && v.is_syn() && v.is_ack() && v.ttl != 0 {
             let hops = hops_from_ttl(v.ttl);
-            self.hops.put(v.src, hops);
-            if let Some(s) = &self.hop_sink {
+            self.hops.put((v.src, v.sport), hops);
+            if let Some(s) = self.hop_sink.as_ref().filter(|_| v.sport == 443) {
                 s.put(v.src, hops);
             }
         }
         Outcome::Pass
+    }
+
+    /// Does this packet belong to a hello (or first request) that is being or has been treated?
+    fn is_part_of_hello(&self, key: &FlowKey, v: &inject::TcpView<'_>) -> bool {
+        self.flows.peek(key) == Some(&v.seq)
+            || self.handled.contains(&(*key, v.seq))
+            || self.pending.contains_key(key)
+            || self.names.peek(key).is_some_and(|n| n.touches(v))
+    }
+
+    /// The wrong byte of `OverlapReversed` may stand only where nothing has been sent before: a
+    /// server that has read everything up to it would read it at once, and one that holds the right
+    /// byte already could take the wrong one instead. So a repeat is only cut.
+    fn guard_wrong_byte(
+        &mut self,
+        key: &FlowKey,
+        v: &inject::TcpView<'_>,
+        pkt: &[u8],
+        out: &mut Outcome,
+    ) {
+        let end = v.seq.wrapping_add(v.payload.len() as u32);
+        let sent_to = *self.sent_to.get_or_insert(*key, || v.seq);
+        if (end.wrapping_sub(sent_to) as i32) > 0 {
+            self.sent_to.put(*key, end);
+        }
+        let Outcome::Modified(list) = &*out else { return };
+        let [later, first] = &list[..] else { return };
+        let (Ok(l), Ok(f)) = (inject::view(later), inject::view(first)) else { return };
+        let Some(&right) = f.payload.last() else { return };
+        let known = self.wrong.get_or_insert_mut(*key, Vec::new);
+        if (l.seq.wrapping_sub(sent_to) as i32) > 0 {
+            known.push((l.seq, right));
+            return;
+        }
+        // Not where a wrong byte waits behind the cut: the server would go on with that.
+        let mut cut = f.payload.len();
+        while known.iter().any(|(place, _)| *place == v.seq.wrapping_add(cut as u32)) {
+            cut += 1;
+        }
+        *out = match inject::build_segments(pkt, &[cut], false) {
+            Ok(pieces) => Outcome::Modified(pieces),
+            Err(_) => Outcome::Pass,
+        };
+    }
+
+    /// The first part of `OverlapReversed` got lost, and the client sends again only what the server
+    /// lacks: everything up to the wrong byte, which the server holds and would then read. So the
+    /// right byte goes along. `None`: `pkt` does not end there.
+    fn with_the_right_byte(
+        &self,
+        key: &FlowKey,
+        v: &inject::TcpView<'_>,
+        pkt: &[u8],
+    ) -> Option<Vec<Vec<u8>>> {
+        let end = v.seq.wrapping_add(v.payload.len() as u32);
+        let known = self.wrong.peek(key)?;
+        let &(_, right) = known.iter().find(|(place, _)| *place == end && !v.payload.is_empty())?;
+        // One byte more could be one too many for the path, so the end goes in its own packet.
+        let (start, last) = v.payload.split_at(v.payload.len() - 1);
+        let end = [last[0], right];
+        let mut pieces = Vec::new();
+        if !start.is_empty() {
+            pieces.push(Piece { offset: 0, payload: start, id_add: 0, ends: false });
+        }
+        pieces.push(Piece { offset: start.len() as i32, payload: &end, id_add: 1, ends: true });
+        pieces.iter().map(|p| inject::build_piece(pkt, p).ok()).collect()
+    }
+
+    /// `Overlap` may put its decoy in front of `v` only when that is the very start of the
+    /// connection. Otherwise it only cuts.
+    fn strategy_at(&self, p: &Prepared, key: &FlowKey, v: &inject::TcpView<'_>) -> StrategyId {
+        if p.strategy == StrategyId::Overlap && self.starts.peek(key) != Some(&v.seq) {
+            StrategyId::SplitSni
+        } else {
+            p.strategy
+        }
     }
 
     fn process_at(&mut self, now: Instant, p: &Prepared, outbound: bool, pkt: &[u8]) -> Outcome {
@@ -779,17 +1141,25 @@ impl Processor {
         if !outbound {
             return self.process_inbound(now, &v, true);
         }
-        let out = self.process_outbound(now, p, &v, pkt);
+        let key = FlowKey { src: v.src, dst: v.dst, sport: v.sport, dport: v.dport };
+        let kept = self.methods.peek(&key).copied().filter(|s| {
+            *s != p.strategy && !v.payload.is_empty() && self.is_part_of_hello(&key, &v)
+        });
+        let own = kept.map(|strategy| Prepared { strategy, ..p.clone() });
+        let p = own.as_ref().unwrap_or(p);
+        // Before anything else: it ends inside the name, so it hides it already.
+        if let Some(list) = self.with_the_right_byte(&key, &v, pkt) {
+            return Outcome::Modified(list);
+        }
+        let mut out = self.process_outbound(now, p, &v, pkt);
+        if p.strategy == StrategyId::OverlapReversed && !v.payload.is_empty() {
+            self.guard_wrong_byte(&key, &v, pkt, &mut out);
+        }
         if matches!(out, Outcome::Modified(_)) {
-            self.modified.put(
-                FlowKey {
-                    src: v.src,
-                    dst: v.dst,
-                    sport: v.sport,
-                    dport: v.dport,
-                },
-                now,
-            );
+            self.modified.put(key, now);
+            if self.methods.put(key, p.strategy).is_none() {
+                self.connections = self.connections.saturating_add(1);
+            }
         }
         out
     }
@@ -819,8 +1189,8 @@ impl Processor {
         if !wanted {
             return Outcome::Pass;
         }
-        let ttl = self.ttl_for(p, v.dst);
-        match plan_http(p.strategy, &p.fake_http, ttl, pkt) {
+        let ttl = self.ttl_for(p, v.dst, v.dport);
+        match plan_http(self.strategy_at(p, &key, v), &p.fake_http, ttl, pkt) {
             Ok(list) => {
                 self.flows.put(key, v.seq);
                 outcome_of(list, pkt)
@@ -849,6 +1219,12 @@ impl Processor {
             // A new connection on this 5-tuple (port reuse): forget the old hello.
             self.flows.pop(&key);
             self.pending.remove(&key);
+            self.names.pop(&key);
+            self.methods.pop(&key);
+            self.wrong.pop(&key);
+            self.sent_to.pop(&key);
+            self.starts.put(key, v.seq.wrapping_add(1));
+            self.copies.pop(&key);
             self.modified.pop(&key);
             self.retx_counted.pop(&key);
             return Outcome::Pass;
@@ -863,21 +1239,28 @@ impl Processor {
         // Paused (auto-select baseline): nothing is rewritten. State cleanup above and hop learning
         // for inbound packets still run.
         if p.paused {
+            if v.dport == 443 && is_client_hello(v.payload) {
+                if let SniLookup::Found(sni) = find_sni_partial(v.payload) {
+                    self.note_host(now, p, v.dst, &sni.host);
+                }
+            }
             return Outcome::Pass;
         }
         if v.dport == 80 {
             return self.process_http(p, key, v, pkt);
         }
-        // HttpHost is an HTTP-only strategy: port 443 stays untouched.
-        if p.strategy == StrategyId::HttpHost {
-            return Outcome::Pass;
-        }
         // Retransmit of a later hello segment we already treated: same treatment.
         if let Some(&cut) = self.handled.get(&(key, v.seq)) {
+            // It may be longer than before and hold the name now.
+            let name = self.names.peek(&key).filter(|_| cuts_at_sni(p.strategy));
+            let cut = name.and_then(|n| n.cut_in(v)).unwrap_or(cut);
             let out = self.apply_segment(p, key, v.seq, pkt, cut);
             if matches!(out, Outcome::Modified(_)) {
                 self.note_retransmit(key);
             }
+            return out;
+        }
+        if let Some(out) = self.repeat_with_other_borders(p, key, v, pkt) {
             return out;
         }
         if let Some(out) = self.continue_pending(now, p, key, v.seq, v.payload, pkt) {
@@ -892,12 +1275,16 @@ impl Processor {
         // been handled yet gets an entry.
         if is_hello_prefix(v.payload) {
             if !self.flows.contains(&key) {
-                self.add_pending(now, key, v.seq, v.payload, false);
+                self.add_pending(now, key, v.seq, v.payload, false, false);
             }
             return Outcome::Pass;
         }
         if !is_client_hello(v.payload) {
             return Outcome::Pass;
+        }
+        // Only the first few bytes had come before, and now they come again with the rest.
+        if self.pending.get(&key).is_some_and(|e| e.seg1_seq == v.seq && e.buf.len() < 9) {
+            self.pending.remove(&key);
         }
         let lookup = find_sni_partial(v.payload);
         if lookup == SniLookup::NotHello {
@@ -908,29 +1295,44 @@ impl Processor {
             Some(_) => true,
             None => false,
         };
+        // A hello whose start left unchanged stays that way when the start is sent again, even if its
+        // address has become known since.
+        let began_unchanged = self.pending.get(&key).is_some_and(|e| e.seg1_seq == v.seq && !e.acted)
+            || (!first_again && self.names.peek(&key).is_some_and(|n| n.hello == v.seq));
         let decision = match &lookup {
-            SniLookup::Found(sni) => decide_set(p.mode, &p.targets, &sni.host),
+            SniLookup::Found(sni) => {
+                self.note_host(now, p, v.dst, &sni.host);
+                let decision = decide_set(p.mode, &p.targets, &sni.host);
+                if decision == Decision::Modify {
+                    self.note_name(p, key, v.seq, sni, v.payload);
+                }
+                decision
+            }
+            _ if began_unchanged => Decision::Pass,
+            _ if waits_for_name(p.strategy) => {
+                self.add_pending(now, key, v.seq, v.payload, false, false);
+                Decision::Pass
+            }
             // The host is in a later segment. General acts anyway (position-independent cuts,
             // see `split_cuts`), and so does Targeted when the destination is a known target IP;
             // both also treat the later segment that holds the SNI (the entry is registered, so
             // a shared-CDN host that turns out not to be a target lets the rest pass). Targeted
             // with an unknown IP passes this segment and waits for the next one to see the SNI.
-            _ if p.mode == Mode::General || self.target_ips.contains_at(now, v.dst) => {
-                if cuts_at_sni(p.strategy) {
-                    self.add_pending(now, key, v.seq, v.payload, true);
-                }
+            _ if p.mode == Mode::General || self.address_known(now, p, v.dst) => {
+                let watch = !cuts_at_sni(p.strategy);
+                self.add_pending(now, key, v.seq, v.payload, true, watch);
                 Decision::Modify
             }
             _ => {
-                self.add_pending(now, key, v.seq, v.payload, false);
+                self.add_pending(now, key, v.seq, v.payload, false, false);
                 Decision::Pass
             }
         };
         if decision == Decision::Pass {
             return Outcome::Pass;
         }
-        let ttl = self.ttl_for(p, v.dst);
-        match plan_actions(p.strategy, &p.fake_hello, ttl, pkt) {
+        let ttl = self.ttl_for(p, v.dst, v.dport);
+        match plan_actions(self.strategy_at(p, &key, v), &p.fake_hello, ttl, pkt) {
             Ok(list) => {
                 self.flows.put(key, v.seq);
                 let out = outcome_of(list, pkt);
@@ -1250,15 +1652,6 @@ mod tests {
     }
 
     #[test]
-    fn http_host_not_handled_on_443() {
-        let o = mk_v4(&hello("discord.com"), 443, 0x18, 1);
-        assert_eq!(
-            plan_actions(StrategyId::HttpHost, FAKE, Some(3), &o),
-            Err(PlanError::Unsupported)
-        );
-    }
-
-    #[test]
     fn plan_rejects_non_hello_and_garbage() {
         let o = mk_v4(b"GET / HTTP/1.1\r\n\r\n", 443, 0x18, 1);
         assert_eq!(
@@ -1371,15 +1764,6 @@ mod tests {
             pr.process(&p, true, &target),
             Outcome::Modified(_)
         ));
-    }
-
-    #[test]
-    fn processor_passes_http_host_strategy_on_443() {
-        let p = prepared(StrategyId::HttpHost, Mode::General, &[]);
-        let mut pr = Processor::new();
-        let o = mk_v4(&hello("example.com"), 443, 0x18, 1);
-        // HttpHost is HTTP-only: a ClientHello on 443 is passed through, not an error.
-        assert_eq!(pr.process(&p, true, &o), Outcome::Pass);
     }
 
     #[test]
@@ -2022,6 +2406,12 @@ mod tests {
         p
     }
 
+    /// The same answer from port 80.
+    fn from_80(mut p: Vec<u8>) -> Vec<u8> {
+        p[20..22].copy_from_slice(&80u16.to_be_bytes());
+        p
+    }
+
     fn synack(ttl: u8) -> Vec<u8> {
         reverse(mk_v4(&[], 443, 0x12, 0), 0x12, ttl, 443)
     }
@@ -2125,13 +2515,13 @@ mod tests {
     fn a_near_host_gets_no_http_decoy_either() {
         let h = |s| prepared(s, Mode::General, &[]);
         let mut pr = Processor::new();
-        pr.process(&h(StrategyId::FakeTtl), false, &synack(62));
+        pr.process(&h(StrategyId::FakeTtl), false, &from_80(synack(62)));
         assert_eq!(
             http(&mut pr, &h(StrategyId::FakeTtl), REQ, 5),
             Outcome::Pass
         );
         let mut pr = Processor::new();
-        pr.process(&h(StrategyId::FakeTtlSplit), false, &synack(62));
+        pr.process(&h(StrategyId::FakeTtlSplit), false, &from_80(synack(62)));
         let Outcome::Modified(v) = http(&mut pr, &h(StrategyId::FakeTtlSplit), REQ, 5) else {
             panic!("not modified")
         };
@@ -2254,8 +2644,8 @@ mod tests {
             panic!("not modified")
         };
         assert_eq!(v.len(), 2);
-        let (off, len) = find_host(REQ).unwrap();
-        let cut = off + len / 2;
+        let (off, _) = find_host(REQ).unwrap();
+        let cut = off + name_cut("cdn.discord.com");
         let (s0, p0, _, _) = seg_info(&v[0]);
         let (s1, p1, _, _) = seg_info(&v[1]);
         assert_eq!((s0, p0.len()), (10, cut));
@@ -2299,27 +2689,10 @@ mod tests {
     }
 
     #[test]
-    fn http_host_strategy_mangles_keeping_length() {
-        let p = prepared(StrategyId::HttpHost, Mode::Targeted, &["discord.com"]);
-        let mut pr = Processor::new();
-        let Outcome::Modified(v) = http(&mut pr, &p, REQ, 7) else {
-            panic!("not modified")
-        };
-        assert_eq!(v.len(), 1);
-        let (seq, pl, _, flags) = seg_info(&v[0]);
-        assert_eq!((seq, pl.len(), flags), (7, REQ.len(), 0x18));
-        assert!(pl.starts_with(b"GET /x HTTP/1.1\r\nhoSt:cdn.discord.com "));
-        assert_valid(&v[0]);
-        // The server still finds the same host.
-        let (o, l) = find_host(pl).unwrap();
-        assert_eq!(&pl[o..o + l], b"cdn.discord.com");
-    }
-
-    #[test]
     fn http_fake_strategies_send_decoy_request() {
         let h = |s| prepared(s, Mode::General, &[]);
         let mut pr = Processor::new();
-        pr.process(&h(StrategyId::FakeTtl), false, &synack(116));
+        pr.process(&h(StrategyId::FakeTtl), false, &from_80(synack(116)));
         let Outcome::Modified(v) = http(&mut pr, &h(StrategyId::FakeTtl), REQ, 5) else {
             panic!("not modified")
         };
