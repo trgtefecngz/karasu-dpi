@@ -106,12 +106,12 @@ impl DohClient {
         let url = validate_url(url_text)?;
         let host = url.host_str().expect("validated URL has a host");
         install_crypto_provider();
+        // No User-Agent: the provider need not know which program asks.
         let mut builder = Client::builder()
             .timeout(TIMEOUT)
             .connect_timeout(TIMEOUT)
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("karasu-dpi");
+            .redirect(reqwest::redirect::Policy::none());
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         if bare.parse::<std::net::IpAddr>().is_err() {
             let name = host;
@@ -396,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn client_does_not_follow_redirects() {
+    fn client_does_not_follow_redirects_or_name_the_app() {
         use std::io::Write;
         use std::net::TcpListener;
 
@@ -409,18 +409,23 @@ mod tests {
             // Consume the headers before responding, avoiding a reset if unread data remains.
             let mut request = std::io::BufReader::new(&mut stream);
             use std::io::BufRead;
+            let mut head = String::new();
             loop {
                 let mut line = String::new();
                 if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
                     break;
                 }
+                head += &line.to_lowercase();
             }
             write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            head
         });
         let client = DohClient::new(&DnsChoice::Cloudflare).unwrap();
         let response = client.client.post(url).send().unwrap();
         assert_eq!(response.status().as_u16(), 307);
-        server.join().unwrap();
+        let head = server.join().unwrap();
+        assert!(head.starts_with("post / "), "{head}");
+        assert!(!head.contains("user-agent") && !head.contains("karasu"), "{head}");
     }
 
     fn live(choice: DnsChoice) {

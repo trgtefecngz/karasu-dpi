@@ -290,10 +290,8 @@ fn analyze(handle: HANDLE, forbidden: u32) -> Result<(OwnerKind, bool)> {
                     .cast::<windows_sys::Win32::Security::ACE_HEADER>()
                     .as_ref();
                 if header.AceType != 0 {
-                    // The private instance directory accepts only ordinary allow/deny ACEs.
-                    if forbidden == u32::MAX && header.AceType != 1 {
-                        non_admin_write = true;
-                    }
+                    // A denial (1) gives nobody anything. Kinds we cannot read may.
+                    non_admin_write |= header.AceType != 1;
                     continue;
                 }
                 if usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
@@ -707,6 +705,20 @@ mod tests {
         };
         assert!(check(&root, &TEST).unwrap());
         assert!(!check(&root, &strict).unwrap());
+    }
+
+    #[test]
+    fn a_permission_of_an_unknown_kind_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = |name: &str, sddl: &'static str| {
+            let folder = dir.path().join(name);
+            assert!(create_as(&folder, sddl).unwrap());
+            check(&folder, &TEST).unwrap()
+        };
+        // Users may write when a condition holds: Windows keeps that as another kind of entry.
+        assert!(!trusted("conditional", "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)(XA;OICI;FA;;;BU;(Member_of {SID(BU)}))"));
+        // A denial gives nobody anything.
+        assert!(trusted("denial", "D:PAI(D;OICI;GW;;;BG)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)"));
     }
 
     fn asides(dir: &Path) -> Vec<std::path::PathBuf> {

@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <strong>26.12.4</strong> · Windows x64 · Rust · AGPL-3.0
+  <strong>26.12.5</strong> · Windows x64 · Rust · AGPL-3.0
 </p>
 
 <p align="center">
@@ -45,9 +45,14 @@ Karasu DPI is an open-source Windows tray application designed to restore access
 
 The application automatically tests bypass methods and chooses a safe strategy for the user's network. All controls are available from a compact system tray panel.
 
-> **Release status — 26.12.4.** With earlier versions, field reports from Türk Telekom and Superonline showed access to all tested blocked addresses. This version keeps those methods, corrects them and adds four new ones, which were tried against simulated DPI boxes and with ordinary sites on a PC without DPI blocks; whether they are needed on real providers is what the reports have to show. Compatibility can vary by provider, network and service, and [a report](#feedback-and-contributions) from your network helps, also when everything works.
+> **Release status — 26.12.5.** A small fix version of 26.12.4; the bypass methods are the same. With earlier versions, field reports from Türk Telekom and Superonline showed access to all tested blocked addresses. 26.12.4 kept those methods, corrected them and added four new ones, which were tried against simulated DPI boxes and with ordinary sites on a PC without DPI blocks; whether they are needed on real providers is what the reports have to show. Compatibility can vary by provider, network and service, and [a report](#feedback-and-contributions) from your network helps, also when everything works.
 >
 > **Use the latest version.** Security and bug fixes are made only in the newest release; older versions do not receive updates.
+
+## Fixed in 26.12.5
+
+- **Secure DNS no longer tells the provider which program asks.** Until now every question to Cloudflare, Google, Quad9 or your own DNS server carried the name of the app.
+- **A stricter check of the app's folders.** A permission of a kind the app cannot read now counts as "not trusted", as it does in the installer. No way to misuse the earlier check was found.
 
 ## New in 26.12.4
 
@@ -132,7 +137,7 @@ Network traffic is processed on your PC, and websites see your normal IP address
 | When | To whom | What for |
 | --- | --- | --- |
 | Connecting | ipinfo.io, or IP.SB as a fallback | To recognise your Internet provider |
-| **Secure DNS** is on | The provider in use | The names your PC looks up, and a fixed public test name. A built-in provider that stops answering is replaced by another one; a custom endpoint is not |
+| **Secure DNS** is on | The provider in use | The names your PC looks up, and a fixed public test name. The provider sees your IP address, but is not told that you use this app. A built-in provider that stops answering is replaced by another one; a custom endpoint is not |
 | **Secure DNS** is on **Auto** | Cloudflare, Google **and** Quad9 | About once a day per network, and when sites or method change: the names of your enabled sites (up to 16 addresses), to compare the answers. Choose a provider by hand and nothing is compared |
 | Checking sites | Your enabled sites and a few control sites | Whether they open |
 | Looking for addresses | A site you added under **My Sites** | Which other addresses belong to it |

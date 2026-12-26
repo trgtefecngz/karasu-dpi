@@ -4,9 +4,13 @@ Discord gibi engelli siteleri açmaya yarayan küçük bir Windows uygulaması. 
 
 **[Son sürümü indir](../../releases/latest)** · [English](README.md)
 
-**Güncel sürüm: 26.12.4.** Önceki sürümlerde Türk Telekom ve Superonline'dan gelen raporlarda denenen engelli adreslerin hepsi açıldı. Bu sürüm o yöntemleri koruyor, düzeltiyor ve dört yeni yöntem ekliyor. Yeniler taklit engel kutularında ve engelsiz bir internette sıradan sitelerle denendi; gerçek sağlayıcılarda ne yaptıklarını raporlar gösterecek. Sonuçlar sağlayıcıya, ağa ve siteye göre değişebilir. Sürüm numarası yıl, ay ve o ayın sürüm sırasından oluşur.
+**Güncel sürüm: 26.12.5.** 26.12.4'ün küçük bir düzeltme sürümüdür, yöntemler aynıdır. Önceki sürümlerde Türk Telekom ve Superonline'dan gelen raporlarda denenen engelli adreslerin hepsi açıldı. 26.12.4 o yöntemleri korudu, düzeltti ve dört yeni yöntem ekledi. Yeniler taklit engel kutularında ve engelsiz bir internette sıradan sitelerle denendi; gerçek sağlayıcılarda ne yaptıklarını raporlar gösterecek. Sonuçlar sağlayıcıya, ağa ve siteye göre değişebilir. Sürüm numarası yıl, ay ve o ayın sürüm sırasından oluşur.
 
 **En güncel güvenlik için her zaman son sürümü kullan.** Güvenlik ve hata düzeltmeleri yalnızca yeni sürümde çıkar, eski sürümler güncellenmez.
+
+## 26.12.5'te düzeltilen
+- **Secure DNS artık uygulamanın adını söylemiyor.** Önceden Cloudflare, Google, Quad9 ya da kendi DNS sunucun, soruyu hangi programın sorduğunu görüyordu.
+- **Uygulamanın klasörleri daha sıkı denetleniyor.** Uygulama tanımadığı türden bir izin görürse klasöre güvenmiyor. Önceki denetimin kötüye kullanılabildiği bir yol bulunmadı.
 
 ## 26.12.4'te yeni
 - **Scan:** Bütün yöntemleri sitelerinde dener, her birinin neyi ne kadar hızlı açtığını yan yana gösterir. Engelleyen kutu hakkında bulabildiğini de yazar. Beğendiğini tek tıkla seçersin.
